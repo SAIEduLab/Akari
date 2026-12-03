@@ -89,7 +89,8 @@ export function verifyChildAggregate(dirs,needs,history,inputs,provenance){
     b=>delete b.schema,b=>b.status='FAIL',b=>b.snapshot.productSha256='0'.repeat(64),b=>b.provenance.testedCommit='0'.repeat(40),
     b=>b.provenance.run='wrong',b=>b.provenance.attempt='999',b=>b.provenance.platform='wrong',b=>delete b.files[b.required[0]],
     b=>b.required.pop(),b=>b.files[b.required[0]]='wrong',b=>b.files['../escape']='0'.repeat(64),b=>b.humanAcceptance='PASS'];
-  const controls=mutations.map((mutate,i)=>{const bad=structuredClone(base);mutate(bad);assert.throws(()=>verifyBundleHeader(bad,'composition',inputs,provenance),refusedAs('child-ux-evidence#1'));return{id:aggregateControlIds[i],rejected:true};});
+  const controlProvenance={...provenance,run:'00000000001',attempt:'1'},controlBase={...structuredClone(base),provenance:structuredClone(controlProvenance)};
+  const controls=mutations.map((mutate,i)=>{const bad=structuredClone(controlBase);mutate(bad);assert.throws(()=>verifyBundleHeader(bad,'composition',inputs,controlProvenance),refusedAs('child-ux-evidence#1'));return{id:aggregateControlIds[i],rejected:true};});
   const f=base.required[0],badHash='0'.repeat(64);assert.notEqual(base.files[f],badHash);const bad=structuredClone(base);bad.files[f]=badHash;
   verifyBundleHeader(bad,'composition',inputs,provenance);assert.throws(()=>verifyBundleFileHashes(bad,dirs.composition),error=>error?.code==='ERR_ASSERTION'&&error.message.startsWith('actual artifact '+f+'\n'),'valid-format hash of actual required evidence cannot be forged');
   controls.push({id:aggregateControlIds.at(-1),rejected:true});
