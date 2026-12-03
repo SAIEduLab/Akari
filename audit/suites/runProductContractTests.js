@@ -46,12 +46,35 @@ async function runProductContractTests() {
       const loaded = await parseProjectFile(text);
       if (JSON.stringify(loaded.project) !== JSON.stringify(p))
         throw new Error('作品の往復で変化しました');
-      for (const [other, words] of [[format - 1, '前の'], [format + 1, 'あたらしい']]) {
+      for (const [other, words] of [[4, '前の'], [format + 1, 'あたらしい']]) {
         const otherFormat = text.replaceAll(marker(format), marker(other));
         const otherError = await parseProjectFile(otherFormat).then(() => null, (error) => error);
         if (otherError?.code !== 'F502' || otherError.message !== words + ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。')
           throw new Error('作品形式' + other + 'の作品を F502 で ことわりませんでした');
       }
+      const upgradedInput = text
+        .replaceAll(PRODUCT_RELEASE, '7.8.9')
+        .replaceAll(marker(format), marker(5))
+        .replace('"formatVersion": ' + format, '"formatVersion": 5')
+        .replace('"languageContractId": ' + expected.languageContractId, '"languageContractId": 4');
+      const upgraded = await parseProjectFile(upgradedInput);
+      if (
+        upgraded.project.formatVersion !== format ||
+        upgraded.project.languageContractId !== expected.languageContractId ||
+        upgraded.project.appVersion !== '7.8.9' ||
+        upgraded.diagnostics.length
+      )
+        throw new Error('作品形式5・言語契約4の作品を自動変換して読み込めませんでした');
+      await reject(
+        () => parseProjectFile(upgradedInput.replace('作品名：', '作品名:')),
+        'F512',
+        'ファイルの 本文と、作品を もどす ための 中身が 合いません。いま なおして いる 作品は かえて いません。',
+      );
+      await reject(
+        () => parseProjectFile(text.replaceAll(marker(format), marker(5))),
+        'F501',
+        'この 作品ファイルは 形が ちがうので、この あかりでは 開けません。この あかりで ほぞんした ファイルを えらんで ください',
+      );
       const otherProducer = text.replaceAll(PRODUCT_RELEASE, '7.8.9');
       const imported = await parseProjectFile(otherProducer);
       if (imported.project.appVersion !== '7.8.9' || imported.diagnostics.length)

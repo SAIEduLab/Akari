@@ -6937,14 +6937,14 @@
    "code": "ERR_ASSERTION",
    "line": "product filename must match release label",
    "at": "audit/lib/product-path.cjs",
-   "detail": "+ 'Akari_1_0_7.html'"
+   "detail": "+ 'Akari_2_0_1.html'"
   },
   {
    "name": "AssertionError",
    "code": "ERR_ASSERTION",
    "line": "product filename must match release label",
    "at": "audit/lib/product-path.cjs",
-   "detail": "+ 'Akari1_0_6.html'"
+   "detail": "+ 'Akari2_0_0.html'"
   },
   {
    "name": "AssertionError",
@@ -6979,14 +6979,14 @@
    "code": "ERR_ASSERTION",
    "line": "no retired product in publication",
    "at": "audit/lib/product-path.cjs",
-   "detail": "+   'Akari_1_0_7.html'"
+   "detail": "+   'Akari_2_0_1.html'"
   },
   {
    "name": "AssertionError",
    "code": "ERR_ASSERTION",
    "line": "no retired product in publication",
    "at": "audit/lib/product-path.cjs",
-   "detail": "+   'Akari1_0_6.html'"
+   "detail": "+   'Akari2_0_0.html'"
   }
  ],
  "surface-negative#1": [

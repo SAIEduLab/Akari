@@ -1,19 +1,20 @@
 import { PRODUCT_RELEASE } from './00-prelude.ts';
-import { AKARI_RUNTIME, AkariError, AssetStore, EVENT_BY_TYPE, EVENT_LABELS, EXTENSION_HOST, LANGUAGE_CONTRACT_ID, LIMITS, MEIJIN_OWNER, PROJECT_FORMAT_ID, assertRuntimeValueLimit, bytesEqual, cloneDesignProject, compactOutsideString, cpLen, decodeBase64, decodedBase64Length, encodeBase64, exactKeys, extensionEnvelope, isMeijinScript, listValue, normalizeCharsOutsideString, numberInUnit, numberValue, quantity, safeId, scalar, sha256, unitOf, validateName } from './02-language-contracts.ts';
-import { defaultMascotAssetRecord, madeWellFormed, wellFormedCopy, wellFormedText, withDefaultMascotAsset } from './03-default-assets-core.ts';
+import { AKARI_RUNTIME, AkariError, AssetStore, EVENT_BY_TYPE, EXTENSION_HOST, LIMITS, MEIJIN_OWNER, assertRuntimeValueLimit, cloneDesignProject, compactOutsideString, cpLen, decodedBase64Length, encodeBase64, exactKeys, extensionEnvelope, isMeijinScript, listValue, normalizeCharsOutsideString, numberInUnit, numberValue, quantity, safeId, scalar, sha256, unitOf, validateName } from './02-language-contracts.ts';
+import { defaultMascotAssetRecord } from './03-default-assets-core.ts';
 import { actionCallPhraseKey, bareName, buildSymbols, nameSource, normalizedDesignDirection, validateDesignProject, validateProject, validateResourceName } from './03-default-assets.ts';
 import { MEIJIN_ONLY_MESSAGE, parseExpression, parseSyntax } from './04-syntax-expressions.ts';
 import { EVERYONE_WAITS } from './04-syntax-sentences.ts';
 import { meijinProjectDefinitions } from './04-meijin-syntax.ts';
 import { BLOCK_SCHEMA_BY_ID, blockDecode, blockEncode, validateSyntaxAst } from './05-command-presentation.ts';
 import { formatExpression, formatScript } from './06-source-formatting.ts';
-import { analyzeProject, extensionsUsedBy, refuseDroppedExtensionInUse, unregisteredExtensions, buildProjectReferenceGraph, documentSyntaxItems, eventCountPlacement, genericReadingError, laneControlPlacement, meijinSelfWord, parseProjectSyntax, placeMeijinDefinitionErrors, projectNotes, resourceChangeImpact, scriptBySourceKey, scriptSourceKey, sourceRegistry, syntaxItemMap, wordLines } from './07-semantic-analysis-core.ts';
+import { analyzeProject, extensionsUsedBy, buildProjectReferenceGraph, documentSyntaxItems, eventCountPlacement, genericReadingError, laneControlPlacement, meijinSelfWord, parseProjectSyntax, placeMeijinDefinitionErrors, projectNotes, resourceChangeImpact, scriptBySourceKey, scriptSourceKey, sourceRegistry, syntaxItemMap, wordLines } from './07-semantic-analysis-core.ts';
+import { validateLoadedAssetRecord } from './07-project-file.ts';
 import { buildBlockIndex, createEditorSession } from './09-editor-sessions.ts';
 
 import type { CompiledProject, Diagnostic, DraftRecord, ResourceReference, SourceContext, SourceRecord, Symbols } from '../types/compiled.d.ts';
 import type { CallableDraft, EditorState, PackedWorkspaceFrame, SavedWorkspaceHistory, SourceEdit, WorkspaceDelta, WorkspaceFrame } from '../types/editor.d.ts';
 import type { SourceRangeOf, TreeNode } from '../types/parse.d.ts';
-import type { ActionDefinitionData, Backdrop, Component, ComponentType, Costume, DataSet, FunctionDefinitionData, ListData, Project, ProjectScript, SavedAsset, SavedProject, SavedScript, ScriptDocument, Sprite, VariableData } from '../types/project.d.ts';
+import type { ActionDefinitionData, Backdrop, Component, ComponentType, Costume, FunctionDefinitionData, ListData, Project, ProjectScript, SavedAsset, SavedProject, SavedScript, ScriptDocument, Sprite, VariableData } from '../types/project.d.ts';
 import type { AssetMeta, AssetRecord, LoadedAsset, RuntimeValue } from '../types/runtime.d.ts';
 import type { BlockTree } from '../types/blocks.d.ts';
 import type { AudioFrameMeta, AudioSniff, DecodedImage, ImageSniff, Mp4Box, WavFile, WavFormat } from '../types/media.d.ts';
@@ -660,7 +661,7 @@ function parseWav(bytes: Uint8Array): WavFile {
     throw new AkariError('F511', 'この 音の ファイルは、こわれて いる ようです。ほかの 音を えらんで ください');
   return { ...fmt, data };
 }
-function rebuildCanonicalWav(parsed: WavFile): Uint8Array<ArrayBuffer> {
+export function rebuildCanonicalWav(parsed: WavFile): Uint8Array<ArrayBuffer> {
   const size = 44 + parsed.data.length + (parsed.data.length & 1),
     out = new Uint8Array(size),
     dv = new DataView(out.buffer),
@@ -979,7 +980,7 @@ export function sniffAudio(bytes: Uint8Array): AudioSniff {
   const clean = stripMp3Metadata(bytes);
   return { mime: 'audio/mpeg', clean, frameMeta: parseMp3FrameMeta(clean) };
 }
-function audioContainerMeta(sn: AudioSniff): AudioFrameMeta {
+export function audioContainerMeta(sn: AudioSniff): AudioFrameMeta {
   return sn.mime === 'audio/wav'
     ? { channels: sn.parsed.channels, sampleRate: sn.parsed.sampleRate }
     : sn.frameMeta;
@@ -1027,7 +1028,7 @@ function awaitMedia<T>(promise: T | PromiseLike<T>, code: string, disposeLate: (
   });
 }
 
-async function decodeImageBytes(bytes: Uint8Array<ArrayBuffer>, mime: string): Promise<DecodedImage> {
+export async function decodeImageBytes(bytes: Uint8Array<ArrayBuffer>, mime: string): Promise<DecodedImage> {
   const blob = new Blob([bytes], { type: mime });
   let bitmap: ImageBitmap | null = null,
     img: HTMLImageElement | null = null,
@@ -1105,7 +1106,7 @@ async function audioContextForValidation() {
   if (!AC) throw new AkariError('R415', 'この ブラウザでは 音を 使えません。ほかの ブラウザで ためして ください');
   return new AC();
 }
-async function decodeAudioMeta(bytes: Uint8Array<ArrayBuffer>) {
+export async function decodeAudioMeta(bytes: Uint8Array<ArrayBuffer>) {
   const ac = await audioContextForValidation();
   try {
     const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
@@ -1381,7 +1382,7 @@ export function serializedRoot(project: Project, assetStore: InstanceType<typeof
   };
 }
 // A saved 名人 script has neither owner nor event; in memory it takes the editor's pseudo owner.
-function inMemoryScripts(scripts: (SavedScript | ProjectScript)[]): ProjectScript[] {
+export function inMemoryScripts(scripts: (SavedScript | ProjectScript)[]): ProjectScript[] {
   return scripts.map(x => {
     if (x?.mode === undefined) return x;
     if (x.mode !== 'meijin' || !exactKeys(x, ['id', 'mode', 'source', ...(Object.hasOwn(x, 'document') ? ['document'] : [])]))
@@ -1703,265 +1704,6 @@ export async function decodeWorkspaceHistory(saved: SavedWorkspaceHistory,builti
   return {frames,cursor:saved.cursor};
 }
 
-function markdownText(value: unknown): string {
-  return String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/([\\`*_{}\[\]()#+.!|~-])/g, '\\$1')
-    .replace(/\r\n?|\n/g, '\\n');
-}
-function markdownFence(value: unknown, language = 'text'): string {
-  const text = String(value).replace(/\r\n?/g, '\n'),
-    runs = text.match(/`+/g) || [],
-    fence = '`'.repeat(Math.max(3, ...runs.map((x) => x.length + 1)));
-  return fence + language + '\n' + text + '\n' + fence + '\n';
-}
-function markdownBody(root: SavedProject): string {
-  const out = [
-    '# あかり ' + root.appVersion + ' の作品',
-    '',
-    `\u4f5c\u54c1\u540d\uff1a${markdownText(root.name)}`,
-    '',
-    '> \u3053\u306e\u672c\u6587\u306f\u95b2\u89a7\u7528\u3067\u3059\u3002\u7de8\u96c6\u306f\u3042\u304b\u308a\u306e\u753b\u9762\u5185\u3067\u884c\u3044\u307e\u3059\u3002\u672b\u5c3e\u306e\u5fa9\u5143\u30c7\u30fc\u30bf\u304c\u6b63\u672c\u3067\u3059\u3002\u672c\u6587\u3068\u6b63\u672c\u304c\u4e00\u81f4\u3057\u306a\u3044\u5834\u5408\u306fF512\u3067\u8aad\u8fbc\u307f\u3092\u4e2d\u6b62\u3057\u3001\u5909\u66f4\u3092\u9ed9\u3063\u3066\u6368\u3066\u307e\u305b\u3093\u3002',
-    '',
-    '## \u753b\u9762',
-    `\u540d\u524d\uff1a${markdownText(root.stage.name)}\uff0f\u5e45\uff1a${root.stage.width}\uff0f\u9ad8\u3055\uff1a${root.stage.height}`,
-    '',
-  ];
-  const data = (title: string, d: DataSet) => {
-    out.push('### ' + markdownText(title));
-    if (!d.variables.length && !d.lists.length) out.push('\u306a\u3057', '');
-    for (const [kind, items] of [
-      ['\u5909\u6570', d.variables] as const,
-      ['\u30ea\u30b9\u30c8', d.lists] as const,
-    ])
-      for (const x of items) {
-        out.push(
-          `${kind}\uff1a${markdownText(x.name)}\uff08${x.id}\uff09`,
-          markdownFence(JSON.stringify(x.initialValue, null, 2), 'json'),
-        );
-      }
-  };
-  out.push('## \u521d\u671f\u30c7\u30fc\u30bf');
-  data('\u4f5c\u54c1', root.projectData);
-  for (const c of root.components) data(c.name, c.localData);
-  out.push('## \u90e8\u54c1');
-  for (const c of root.components) {
-    out.push('### ' + markdownText(c.name) + `\uff08${c.type} / ${c.id}\uff09`);
-    const { localData, costumes, ...props } = c;
-    out.push(markdownFence(JSON.stringify(props, null, 2), 'json'));
-  }
-  out.push('## \u3067\u304d\u3054\u3068\u306e\u30b3\u30fc\u30c9');
-  for (const script of root.scripts) {
-    if (script.mode === 'meijin') { out.push('### ' + markdownText('名人の本文'), markdownFence(script.source)); continue; }
-    const target =
-      script.targetId === 'stage'
-        ? root.stage
-        : root.components.find((x) => x.id === script.targetId);
-    out.push(
-      '### ' +
-        markdownText(target?.name || script.targetId) +
-        ' / ' +
-        markdownText(EVENT_LABELS[script.event] || script.event),
-      markdownFence(script.source),
-    );
-  }
-  for (const [label, defs] of [
-    ['\u52d5\u4f5c', root.actions] as const,
-    ['\u6c42\u5024', root.functions] as const,
-  ]) {
-    out.push('## ' + label);
-    if (!defs.length) out.push('\u306a\u3057', '');
-    for (const d of defs) {
-      out.push(
-        '### ' + markdownText(d.name),
-        '所属：' + markdownText(root.stage.name) + '（' + d.ownerId + '）',
-        '\u5f15\u6570\uff1a' +
-          (d.args.length ? d.args.map(markdownText).join('\u3001') : '\u306a\u3057'),
-        '',
-        markdownFence(d.source),
-      );
-    }
-  }
-  out.push(
-    '## \u7d20\u6750',
-    '### \u80cc\u666f',
-    markdownFence(JSON.stringify(root.stage.backdrops, null, 2), 'json'),
-  );
-  for (const c of root.components)
-    if (c.type === 'sprite')
-      out.push(
-        '### ' + markdownText(c.name) + '\u306e\u8863\u88c5',
-        markdownFence(JSON.stringify(c.costumes, null, 2), 'json'),
-      );
-  out.push(
-    '### \u97f3',
-    markdownFence(JSON.stringify(root.sounds, null, 2), 'json'),
-    '### \u7d20\u6750\u30c7\u30fc\u30bf\u4e00\u89a7',
-  );
-  for (const a of root.assets)
-    out.push(`- ${a.id} / ${a.kind} / ${a.mime} / ${a.byteLength} bytes / SHA-256: ${a.sha256}`);
-  if (!root.assets.length) out.push('\u306a\u3057');
-  if(root.editorState)out.push('','## 書きかけと編集位置',markdownFence(JSON.stringify(root.editorState,null,2),'json'));
-  out.push(
-    '',
-    '## \u5fa9\u5143\u30c7\u30fc\u30bf',
-    '\u3053\u306e \u30c7\u30fc\u30bf\u3068 \u4e0a\u306e \u672c\u6587\u306f \u540c\u3058 \u4f5c\u54c1\u304b\u3089 \u751f\u6210\u3055\u308c\u3066 \u3044\u307e\u3059\u3002',
-    '',
-  );
-  return out.join('\n') + '\n';
-}
-const MARKDOWN_BEGIN = '<!-- AKARI-PROJECT-F' + PROJECT_FORMAT_ID + '-DATA-BEGIN -->\n```json\n';
-const MARKDOWN_END = '\n```\n<!-- AKARI-PROJECT-F' + PROJECT_FORMAT_ID + '-DATA-END -->\n';
-
-export function serializeProject(project: Project, assetStore: InstanceType<typeof AssetStore> = new AssetStore(), editorState: EditorState | null = null): string {
-  project = { ...wellFormedCopy({ ...project, ...(project.extensions ? { extensions: undefined } : {}) }), ...(project.extensions ? { extensions: project.extensions } : {}) }; // (JSON keeps an extension's state as it is)
-  assetStore = withDefaultMascotAsset(project, assetStore);
-  const root = serializedRoot(project, assetStore);
-  if(editorState!==null)root.editorState=validateEditorState(madeWellFormed(cloneDesignProject(editorState)),project);
-  validateSerializedProjectStructure(root);
-  const payload = JSON.stringify(root, null, 2).replace(
-    /[<>&\u2028\u2029]/g,
-    (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'),
-  );
-  const text = markdownBody(root) + MARKDOWN_BEGIN + payload + MARKDOWN_END;
-  if (new TextEncoder().encode(text).length > LIMITS.fileBytes)
-    throw new AkariError('F504', `ほぞんする ファイルは ${LIMITS.fileBytes / 1048576}MiBまでです`);
-  return text;
-}
-// options.upgradeExtensions opens a work recorded with an older release of a registered extension
-// (see the extension host's upgradeRequirements); the caller asks the person first.
-export async function parseProjectFile(text: string, options: { upgradeExtensions?: boolean } = {}) {
-  if (typeof text !== 'string' || new TextEncoder().encode(text).length > LIMITS.fileBytes)
-    throw new AkariError(
-      'F504',
-      `作品の ファイルは ${LIMITS.fileBytes / 1048576}MiBまでです`,
-    );
-  text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-  const begin = text.lastIndexOf(MARKDOWN_BEGIN);
-  let root: SavedProject;
-  try {
-    if (begin < 0 || !text.endsWith(MARKDOWN_END)) throw Error();
-    // (read as a work's file; validateSerializedProjectStructure checks it below)
-    root = JSON.parse(text.slice(begin + MARKDOWN_BEGIN.length, -MARKDOWN_END.length)) as SavedProject;
-  } catch (_) {
-    // A file written in another project format names its format in the data marker.
-    const other = text.match(/<!-- AKARI-PROJECT-F(\d+)-DATA-BEGIN -->/);
-    if (other && Number(other[1]) !== PROJECT_FORMAT_ID)
-      throw Object.assign(new AkariError(
-        'F502',
-        (Number(other[1]) < PROJECT_FORMAT_ID ? '前の' : 'あたらしい') +
-          ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。',
-      ), { otherFormat: true });
-    throw new AkariError(
-      'F502',
-      '作品の 中身を 読めません。あかりで ほぞんした ファイル（名前が「.akari.md」で おわる ファイル）を えらんで ください',
-    );
-  }
-  // A work of this project format saved with another language contract (an earlier あかり wrote 4): its sentences may run
-  // otherwise here, so it is not opened, and the child is told it comes from another あかり, as for another format.
-  if (root && typeof root === 'object' && root.schema === 'akari-project' && root.formatVersion === PROJECT_FORMAT_ID &&
-    Number.isSafeInteger(root.languageContractId) && root.languageContractId > 0 && root.languageContractId !== LANGUAGE_CONTRACT_ID)
-    throw Object.assign(new AkariError(
-      'F502',
-      (root.languageContractId < LANGUAGE_CONTRACT_ID ? '前の' : 'あたらしい') +
-        ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。',
-    ), { otherFormat: true });
-  const recorded = root, unregistered = root && typeof root === 'object' ? unregisteredExtensions(root.extensions) : [];
-  if (options.upgradeExtensions && root && typeof root === 'object' && Object.hasOwn(root, 'extensions'))
-    root = { ...root, extensions: EXTENSION_HOST.upgradeRequirements(root.extensions, unregistered).envelope };
-  let assetIds: Set<string>;
-  try { ({ assetIds } = validateSerializedProjectStructure(root)); }
-  catch (error) {
-    // (an E703 error is the host's AkariError and may carry the upgrades; a work using an extension they drop is refused, unasked, as opening it with them refuses it)
-    if (!options.upgradeExtensions && (error as { code?: unknown } | null)?.code === 'E703' && root && typeof root === 'object' && Object.hasOwn(root, 'extensions')) {
-      let plan: ReturnType<typeof EXTENSION_HOST.upgradeRequirements> | null = null;
-      try { plan = EXTENSION_HOST.upgradeRequirements(root.extensions, unregistered); } catch (_) {}
-      if (plan?.upgrades.length && plan.dropped.length) await parseProjectFile(text, { upgradeExtensions: true });
-      if (plan?.upgrades.length) (error as InstanceType<typeof AkariError> & { extensionUpgrades?: unknown }).extensionUpgrades = plan.upgrades;
-    }
-    throw error;
-  }
-  // (a text in UTF-8 has U+FFFD for each half of a surrogate pair that stood alone in it)
-  const body = text.slice(0, begin), written = markdownBody(recorded);
-  if (body !== written && body !== wellFormedText(written))
-    throw new AkariError('F512', 'ファイルの 本文と、作品を もどす ための 中身が 合いません。いま なおして いる 作品は かえて いません。');
-  const store = new AssetStore();
-  for (const record of root.assets) store.addImmutable(await validateLoadedAssetRecord(record));
-  const project: Project & { assets?: SavedAsset[]; editorState?: EditorState } = {
-    ...root,
-    components: root.components.map((c) => ({ ...c, direction: normalizedDesignDirection(c.direction) })),
-    scripts: inMemoryScripts(root.scripts),
-  };
-  delete project.assets;
-  delete project.editorState;
-  validateAssetReferences(project, store, { serializedAssetIds: assetIds });
-  const diagnostics = compileProject(project).errors; refuseDroppedExtensionInUse(unregistered, project, diagnostics);
-  return { project, assetStore: store, diagnostics, ...(root.editorState?{editorState:root.editorState}:{}) };
-}
-async function validateLoadedAssetRecord(a: SavedAsset): Promise<LoadedAsset> {
-  const bytes = decodeBase64(a.dataBase64);
-  if (bytes.length !== a.byteLength)
-    throw new AkariError('F508', '絵や音の大きさが、記録と合いません');
-  const digest = await sha256(bytes);
-  if (digest !== a.sha256) throw new AkariError('F508', '絵や音の中身が、記録と合いません');
-  if (a.kind === 'image') {
-    const sn = sniffImage(bytes);
-    if (sn.mime !== a.mime) throw new AkariError('F509', '絵の ファイルの 形が、書いて ある 形と 合いません。作品の ファイルが こわれて いる ようです');
-    const dec = await decodeImageBytes(bytes, a.mime);
-    try {
-      if (dec.width !== sn.width || dec.height !== sn.height)
-        throw new AkariError('F510', '絵の 大きさが、書いて ある 大きさと 合いません。作品の ファイルが こわれて いる ようです');
-    } finally {
-      dec.close();
-    }
-    return {
-      id: a.id,
-      kind: 'image',
-      mime: a.mime,
-      byteLength: a.byteLength,
-      sha256: a.sha256,
-      bytes,
-      meta: { width: sn.width, height: sn.height },
-    };
-  }
-  const sn = sniffAudio(bytes);
-  if (sn.mime !== a.mime) throw new AkariError('F509', '音の ファイルの 形が、書いて ある 形と 合いません。作品の ファイルが こわれて いる ようです');
-  if (a.mime === 'audio/mpeg' && !bytesEqual(sn.clean, bytes))
-    throw new AkariError('F508', 'ほぞんした 音（MP3）に、取りのぞく はずの おまけの 情報が 残って います');
-  // (the file's kind is the one recorded: checked above)
-  if (a.mime === 'audio/wav') {
-    const rebuilt = rebuildCanonicalWav(sn.parsed!);
-    if (!bytesEqual(rebuilt, bytes))
-      throw new AkariError('F508', 'ほぞんした 音（WAV）が、決まった 形に なって いません');
-  }
-  if (['audio/mp4', 'audio/flac', 'audio/ogg'].includes(a.mime) && !bytesEqual(sn.clean, bytes))
-    throw new AkariError('F508', 'ほぞんした 音が、おまけの 情報を 取りのぞいた 決まった 形に なって いません');
-  const containerMeta = audioContainerMeta(sn);
-  checkAudioContainerLimits(containerMeta);
-  if (sn.duration != null) checkAudioLimits({ ...containerMeta, duration: sn.duration });
-  const decoded = await decodeAudioMeta(bytes);
-  if (decoded.channels !== containerMeta.channels)
-    throw new AkariError('F511', 'この 音の ファイルは、中身が 合って いません。ほかの 音を 使って ください');
-  if (sn.duration != null && Math.abs(decoded.duration - sn.duration) > 0.02)
-    throw new AkariError('F511', 'この 音の ファイルは、書いて ある 長さと 本当の 長さが 合いません。ほかの 音を 使って ください');
-  const meta = {
-    duration: decoded.duration,
-    channels: containerMeta.channels,
-    sampleRate: containerMeta.sampleRate,
-  };
-  checkAudioLimits(meta);
-  return {
-    id: a.id,
-    kind: 'audio',
-    mime: a.mime,
-    byteLength: a.byteLength,
-    sha256: a.sha256,
-    bytes,
-    meta,
-  };
-}
 function parseLiteralForData(text: unknown, kind: 'variable' | 'list'): RuntimeValue {
   const s = String(text ?? '').trim();
   const dummy: Pick<Project, 'projectData' | 'components' | 'actions' | 'functions'> = { projectData: { variables: [], lists: [] }, components: [], actions: [], functions: [] };

@@ -7348,36 +7348,41 @@
       "id": "CC-156",
       "item": "CI-075",
       "kind": "file",
-      "title": "作品形式5（formatVersion: 5。前のあかりで保存した作品）を名乗る作品は開けず、断る",
-      "polarity": "negative",
+      "title": "作品形式5・言語契約4（formatVersion: 5、languageContractId: 4）の作品ファイルは元の本文一致を検証して自動変換で開ける",
+      "polarity": "positive",
       "basis": [
         {
           "file": "LANGUAGE.md",
-          "quote": "作品形式5以前の作品（これより前のあかりで保存した作品）と、その実行データは読み込めません。変換の仕組みや、移行のための情報は持ちません。"
+          "quote": "作品形式5・言語契約4の作品ファイル（`.akari.md`）は、元の形式で本文一致と構造・素材を検証したうえで作品形式6・言語契約5へ自動変換して開きます。"
         },
         {
           "file": "LANGUAGE.md",
-          "quote": "形式の自動変換や所属補完は行いません。"
+          "quote": "読み込み時は作品形式5の`<!-- AKARI-PROJECT-F5-DATA-BEGIN -->`と`<!-- AKARI-PROJECT-F5-DATA-END -->`で囲まれた作品形式5・言語契約4のファイルも受け入れ、元の本文と復元データの一致を検証してから作品形式6・言語契約5へ自動変換します"
         }
       ],
       "action": "open-declared",
       "declare": {
-        "formatVersion": 5
+        "formatVersion": 5,
+        "languageContractId": 4
       },
       "expect": {
-        "refused": true
+        "refused": false
       }
     },
     {
       "id": "CC-157",
       "item": "CI-075",
       "kind": "file",
-      "title": "作品形式5（projectFormatVersion: 5）を名乗る実行データも読み込めず、断る",
+      "title": "作品形式5に対して言語契約が5の不整合ファイル（projectFormatVersion: 5）や作品形式5の実行データは読み込めず、断る",
       "polarity": "negative",
       "basis": [
         {
           "file": "LANGUAGE.md",
-          "quote": "作品形式5以前の作品（これより前のあかりで保存した作品）と、その実行データは読み込めません。変換の仕組みや、移行のための情報は持ちません。"
+          "quote": "一方、作品形式5の自動保存と、作品形式5またはruntime契約4の実行データは自動変換せず開きません。"
+        },
+        {
+          "file": "LANGUAGE.md",
+          "quote": "作品形式に対して対応外の言語契約を持つ作品（作品形式6で言語契約4や6、作品形式5で言語契約5など）は、対応外の形式と同じくF502の文で断ります。"
         },
         {
           "file": "LANGUAGE.md",
@@ -7396,16 +7401,16 @@
       "id": "CC-158",
       "item": "CI-075",
       "kind": "file",
-      "title": "作品形式3（formatVersion: 3）のように5より前の作品も開けず、断る",
+      "title": "作品形式3（formatVersion: 3）のように作品形式4以前の作品は開けず、断る",
       "polarity": "negative",
       "basis": [
         {
           "file": "LANGUAGE.md",
-          "quote": "作品形式5以前の作品（これより前のあかりで保存した作品）と、その実行データは読み込めません。変換の仕組みや、移行のための情報は持ちません。"
+          "quote": "作品形式4以前の作品と、作品形式5以前の実行データは読み込めません。"
         },
         {
           "file": "LANGUAGE.md",
-          "quote": "形式の自動変換や所属補完は行いません。"
+          "quote": "対応外の形式の自動変換や所属補完は行いません。"
         }
       ],
       "action": "open-declared",
@@ -7478,15 +7483,7 @@
         },
         {
           "file": "LANGUAGE.md",
-          "quote": "言語契約4の作品（前のあかりで保存した作品と自動保存）と、runtime契約4の実行データは開きません。"
-        },
-        {
-          "file": "LANGUAGE.md",
-          "quote": "作品形式が同じで言語契約の違う作品は、作品形式の違う作品と同じくF502の文で断ります。"
-        },
-        {
-          "file": "LANGUAGE.md",
-          "quote": "作品形式の6は、言語契約4の作品を開かないので、作品ファイルの印と自動保存の保存先を前のあかり（作品形式5）と分けるための番号です。"
+          "quote": "作品形式に対して対応外の言語契約を持つ作品（作品形式6で言語契約4や6、作品形式5で言語契約5など）は、対応外の形式と同じくF502の文で断ります。"
         },
         {
           "file": "LANGUAGE.md",
@@ -13613,12 +13610,12 @@
       "id": "CC-297",
       "item": "CI-079",
       "kind": "ui",
-      "title": "前のあかりの作品形式5の印（AKARI-PROJECT-F5-DATA）で囲んだ作品ファイルを「開く」と、F502の文を「この ファイルは 開けなかったよ」の画面に出し、いまの作品をそのまま残す",
+      "title": "前のあかりの作品形式4の印（AKARI-PROJECT-F4-DATA）で囲んだ作品ファイルを「開く」と、F502の文を「この ファイルは 開けなかったよ」の画面に出し、いまの作品をそのまま残す",
       "polarity": "negative",
       "basis": [
         {
           "file": "LANGUAGE.md",
-          "quote": "復元データの印が別の作品形式を示すファイルはF502で拒否し、「前の あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。」"
+          "quote": "復元データの印が対応外の作品形式（作品形式4以前や7以上）を示すファイルはF502で拒否し、「前の あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。」"
         },
         {
           "file": "LANGUAGE.md",
@@ -13630,7 +13627,7 @@
         },
         {
           "file": "LANGUAGE.md",
-          "quote": "作品ファイルは復元データを`<!-- AKARI-PROJECT-F6-DATA-BEGIN -->`と`<!-- AKARI-PROJECT-F6-DATA-END -->`で囲みます。"
+          "quote": "作品ファイルは復元データを`<!-- AKARI-PROJECT-F6-DATA-BEGIN -->`と`<!-- AKARI-PROJECT-F6-DATA-END -->`で囲みます"
         },
         {
           "file": "LANGUAGE.md",
@@ -13638,7 +13635,7 @@
         }
       ],
       "steps": [
-        "作品ファイル（名前が「.akari.md」で おわる ファイル）を一つ用意し、その復元データを囲む印「<!-- AKARI-PROJECT-F6-DATA-BEGIN -->」「<!-- AKARI-PROJECT-F6-DATA-END -->」を「<!-- AKARI-PROJECT-F5-DATA-BEGIN -->」「<!-- AKARI-PROJECT-F5-DATA-END -->」に書きかえたファイルを用意する",
+        "作品ファイル（名前が「.akari.md」で おわる ファイル）を一つ用意し、その復元データを囲む印「<!-- AKARI-PROJECT-F6-DATA-BEGIN -->」「<!-- AKARI-PROJECT-F6-DATA-END -->」を「<!-- AKARI-PROJECT-F4-DATA-BEGIN -->」「<!-- AKARI-PROJECT-F4-DATA-END -->」に書きかえたファイルを用意する",
         "ブロックで「はじめて」のまま、作品を作り直さずに、上部の「作品」から「開く」を押し、そのファイルを選ぶ",
         "出てきた画面を見てから「とじる」を押す"
       ],
