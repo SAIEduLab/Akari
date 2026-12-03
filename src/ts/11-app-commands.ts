@@ -5,7 +5,8 @@ import { parseSyntax } from './04-syntax-expressions.ts';
 import { meijinProjectDefinitions } from './04-meijin-syntax.ts';
 import { formatScript } from './06-source-formatting.ts';
 import { scriptBySourceKey, scriptMetadataFromHeading } from './07-semantic-analysis-core.ts';
-import { assetStateFingerprint, canonicalizeAudio, canonicalizeImage, compileProject, makeAssetBlob, parseDataFormInitial, parseProjectFile, prepareMeijinProcedureRename, prepareResourceRename, serializeProject, validateAssetReferences } from './07-semantic-analysis.ts';
+import { assetStateFingerprint, canonicalizeAudio, canonicalizeImage, compileProject, makeAssetBlob, parseDataFormInitial, prepareMeijinProcedureRename, prepareResourceRename, validateAssetReferences } from './07-semantic-analysis.ts';
+import { parseProjectFile, serializeProject } from './07-project-file.ts';
 import { safeDownloadName } from './08-stage-and-export.ts';
 import { TUTORIAL_COURSES, TUTORIAL_STEPS, buildBlockIndex, makeTutorialProject, prepareBlockEdit, refreshEditorSession, tutorialAllows, tutorialAssetRecords, tutorialCourseSteps, tutorialDefine, tutorialDestination, tutorialExpectedTrees, tutorialExtensionSteps, tutorialField, tutorialSequence, tutorialStep } from './09-editor-sessions.ts';
 import { COLOR_PRESETS, designResizeGeometry, designResizeMode, pickerHex, pickerHexToHsv, pickerRgb, pickerWheelHS } from './10-block-view.ts';
@@ -18,7 +19,6 @@ import type { RuntimeValue } from '../types/runtime.d.ts';
 import type { ErrorRecord } from '../types/scheduler.d.ts';
 import type { Unit } from '../../extensions/types.d.ts';
 import type { Heading, UnfilteredHeading } from '../types/syntax-base.d.ts';
-
 // ────────────────────────────────────────────────────────────────────────
 // 11 — Application commands, the operations no other operation uses: they start from what the child does. Running,
 // saving, opening and exporting, undo and redo, dragging and resizing, part properties, block operations, importing

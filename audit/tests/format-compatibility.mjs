@@ -48,6 +48,10 @@ const fixture=()=>{
   return p;
 };
 const priorProject=fixture(),savedPrior=priorApi.serializeProject(priorProject);
+const savedPreviousContract=savedPrior
+  .replaceAll('AKARI-PROJECT-F'+contracts.projectFormatVersion+'-DATA-','AKARI-PROJECT-F5-DATA-')
+  .replace('"formatVersion": '+contracts.projectFormatVersion,'"formatVersion": 5')
+  .replace('"languageContractId": '+contracts.languageContractId,'"languageContractId": 4');
 const unfinishedSources=[['LF','\n'],['CRLF','\r\n'],['CR','\r'],['LS','\u2028'],['PS','\u2029']].map(([separator,nl])=>({separator,source:'右に曲がる。'+nl+'4回くり返す。'}));
 const unfinishedProject=({separator,source})=>{const project=fixture();project.name='未完成の作品-'+separator;project.scripts=[{id:'unfinished',targetId:'button-1',event:'start',source}];return project;};
 const results=[],pageErrors=[],networkRequests=[];
@@ -77,6 +81,19 @@ await run('FORMAT-PROJECT-PRODUCER-INDEPENDENT',async()=>{
   assert.ok(currentFile.startsWith(`# あかり ${currentRelease} の作品`));
   assert.equal((await api.parseProjectFile(currentFile)).project.appVersion,currentRelease);
   assert.deepEqual(plain((await api.parseProjectFile(currentFile)).project.scripts),plain(priorProject.scripts));
+  const upgraded=await api.parseProjectFile(savedPreviousContract);
+  assert.equal(upgraded.project.appVersion,priorRelease);
+  assert.equal(upgraded.project.formatVersion,contracts.projectFormatVersion);
+  assert.equal(upgraded.project.languageContractId,contracts.languageContractId);
+  assert.deepEqual(plain(upgraded.project.scripts),plain(priorProject.scripts));
+  assert.deepEqual(plain(upgraded.project.actions),plain(priorProject.actions));
+  assert.deepEqual(plain(upgraded.project.functions),plain(priorProject.functions));
+  assert.deepEqual(plain(api.compileProject(upgraded.project).errors),[]);
+  const upgradedFile=api.serializeProject(upgraded.project,upgraded.assetStore);
+  assert.ok(upgradedFile.includes('AKARI-PROJECT-F'+contracts.projectFormatVersion+'-DATA-BEGIN'));
+  assert.equal((await api.parseProjectFile(upgradedFile)).project.appVersion,currentRelease);
+  await assert.rejects(()=>api.parseProjectFile(savedPreviousContract.replace('作品名：','作品名:')),{code:'F512'});
+  await assert.rejects(()=>api.parseProjectFile(savedPrior.replaceAll('AKARI-PROJECT-F'+contracts.projectFormatVersion+'-DATA-','AKARI-PROJECT-F4-DATA-')),error=>error.code==='F502'&&error.otherFormat===true);
   const unfinished=[];
   for(const c of unfinishedSources){
     const loaded=await api.parseProjectFile(api.serializeProject(unfinishedProject(c),api.makeDefaultAssetStore()));
@@ -215,6 +232,18 @@ await withBrowser(browserPath,async browser=>{
     const saved=fs.readFileSync(file,'utf8'),loaded=await api.parseProjectFile(saved);
     assert.equal(loaded.project.appVersion,currentRelease);
     assert.equal(loaded.project.scripts[0].source,priorProject.scripts[0].source);
+    await p.locator('#fileInput').setInputFiles({name:'previous-contract.akari.md',mimeType:'text/markdown',buffer:Buffer.from(savedPreviousContract)});
+    await p.waitForFunction(([v,fmt,lang])=>!document.querySelector('#fileInput').value&&Akari.app.editorState.state==='DESIGN'&&Akari.app.project.appVersion===v&&Akari.app.project.formatVersion===fmt&&Akari.app.project.languageContractId===lang,[priorRelease,contracts.projectFormatVersion,contracts.languageContractId]);
+    const upgradedBrowserState=await editorState(p);
+    assert.equal(upgradedBrowserState.dirty,false,'auto-converted project opens clean');
+    assert.equal(upgradedBrowserState.source,priorProject.scripts[0].source);
+    const upgradedPending=p.waitForEvent('download');await (await reveal(p.locator('#saveBtn'))).click();await confirmSave(p);
+    const upgradedFile=path.join(path.dirname(output),'format-upgraded-resaved.akari.md');await (await upgradedPending).saveAs(upgradedFile);
+    const upgradedSaved=fs.readFileSync(upgradedFile,'utf8'),upgradedLoaded=await api.parseProjectFile(upgradedSaved);
+    assert.ok(upgradedSaved.includes('AKARI-PROJECT-F'+contracts.projectFormatVersion+'-DATA-BEGIN'));
+    assert.equal(upgradedLoaded.project.appVersion,currentRelease);
+    assert.equal(upgradedLoaded.project.formatVersion,contracts.projectFormatVersion);
+    assert.equal(upgradedLoaded.project.languageContractId,contracts.languageContractId);
     const unfinished=[];
     for(const c of unfinishedSources){
       const project=unfinishedProject(c),text=api.serializeProject(project,api.makeDefaultAssetStore());

@@ -4,6 +4,18 @@
     {
       "change": "rewritten-test:audit/suites/runAkariSelfTests.js",
       "reason": "Updated expected assist outputs on lines 629-630 for unpunctuated until-action inputs to RepeatUntil followed by WaitUntil."
+    },
+    {
+      "change": "version:2.0.0",
+      "reason": "Updated product release label to 2.0.0 with format-5 and language-contract-4 project file auto-conversion."
+    },
+    {
+      "change": "rewritten-test:audit/suites/runProductContractTests.js",
+      "reason": "Updated FORMAT-EXECUTABLE-CONTRACT to refuse format 4 with F502 and verify format-5 and language-contract-4 auto-conversion, body mismatch F512, and marker/format mismatch F501."
+    },
+    {
+      "change": "rewritten-test:audit/tests/child-ux.mjs",
+      "reason": "Compare the synthetic provenance negative controls in staticControls, matrix, and language against fixed run '00000000001' and attempt '1' so local runs and attempt >= 2 reruns produce the recorded child-ux refusal details."
     }
   ],
   "allowances": [

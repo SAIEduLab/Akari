@@ -7061,7 +7061,7 @@ body[data-meijin-level="on"] #sampleBtn { display:none !important; }
 (() => {
   'use strict';
   // Release labels identify the producer; data contracts determine acceptance.
-  const PRODUCT_RELEASE = '1.0.6';
+  const PRODUCT_RELEASE = '2.0.0';
   function productLabel(compact = false) {
     return `あかり${compact ? '' : ' '}${PRODUCT_RELEASE}`;
   }
@@ -29208,6 +29208,47 @@ SOFTWARE.
     return {frames,cursor:saved.cursor};
   }
 
+  function parseLiteralForData(text, kind) {
+    const s = String(text ?? '').trim();
+    const dummy = { projectData: { variables: [], lists: [] }, components: [], actions: [], functions: [] };
+    // (the names of a work with no data, parts or made blocks: buildSymbols reads no more than these, and no script)
+    const sy = buildSymbols(dummy);
+    // Unquoted ordinary text remains a convenient initial text value. Explicit
+    // literal delimiters and numeric prefixes always undergo the language lexer.
+    if (kind === 'variable' && !/^(?:[「［（(]|条件の答え|[＋+－−-]?[０-９0-9])/.test(s)) return s;
+    const ast = parseExpression(s || '［］', sy, {});
+    const literal = n => {
+      if (['NumberLiteral', 'StringLiteral', 'BooleanLiteral'].includes(n.kind)) return n.value;
+      if (n.kind === 'QuantityLiteral') return quantity(numberInUnit(literal(n.value), n.unit), n.unit);
+      if (n.kind === 'UnitlessRead') return numberValue(literal(n.value));
+      if (n.kind === 'UnaryExpression' && ['NEG', 'POS'].includes(n.op)) {
+        const value = literal(n.value), magnitude = numberValue(value);
+        return quantity(n.op === 'NEG' ? -magnitude : magnitude, unitOf(value));
+      }
+      if (n.kind === 'ListLiteral') return n.items.map(literal);
+      throw new AkariError('R411', 'はじめの 中身には、数や 文字など、決まった ものを 書きます。計算や へんすう・リストの 名前は 使えません。れい：0、こんにちは');
+    };
+    const value = literal(ast);
+    if (kind === 'variable' ? !scalar(value) : !listValue(value))
+      throw new AkariError('R411', kind === 'variable' ? 'へんすう（1つ おぼえる はこ）の はじめの 中身には、数か 文字を 1つだけ 書きます。れい：0' : 'リストの はじめの 中身は、［ ］で かこみ、「、」で 分けて 書きます。れい：［「本」、「かさ」、3］');
+    assertRuntimeValueLimit(value);
+    // (checked above: one value, or a list of values)
+    return value;
+  }
+  function parseDataFormInitial(text,kind,{mode='literal',expectedUnit=null}={}) {
+    if(!['variable','list'].includes(kind)||!['literal','lines'].includes(mode))throw new AkariError('F503','へんすう・リストの 中身の 入れ方が 正しく ありません');
+    let value;
+    if(kind==='list'&&mode==='lines')value=String(text)===''?[]:String(text).replace(/\r\n?/g,'\n').split('\n');
+    else value=parseLiteralForData(text,kind);
+    if(kind==='variable'&&expectedUnit)value=quantity(numberInUnit(value,expectedUnit,'たんいを 決めた へんすうの、はじめの 中身には 数を 入れて ください。れい：0'),expectedUnit);
+    assertRuntimeValueLimit(value);return value;
+  }
+
+
+  // ────────────────────────────────────────────────────────────────────────
+  // 07 — Saved project markdown serialization, parsing and asset verification
+  // ────────────────────────────────────────────────────────────────────────
+
   function markdownText(value) {
     return String(value)
       .replace(/&/g, '&amp;')
@@ -29308,7 +29349,7 @@ SOFTWARE.
     for (const a of root.assets)
       out.push(`- ${a.id} / ${a.kind} / ${a.mime} / ${a.byteLength} bytes / SHA-256: ${a.sha256}`);
     if (!root.assets.length) out.push('\u306a\u3057');
-    if(root.editorState)out.push('','## 書きかけと編集位置',markdownFence(JSON.stringify(root.editorState,null,2),'json'));
+    if (root.editorState) out.push('', '## 書きかけと編集位置', markdownFence(JSON.stringify(root.editorState, null, 2), 'json'));
     out.push(
       '',
       '## \u5fa9\u5143\u30c7\u30fc\u30bf',
@@ -29317,14 +29358,24 @@ SOFTWARE.
     );
     return out.join('\n') + '\n';
   }
-  const MARKDOWN_BEGIN = '<!-- AKARI-PROJECT-F' + PROJECT_FORMAT_ID + '-DATA-BEGIN -->\n```json\n';
-  const MARKDOWN_END = '\n```\n<!-- AKARI-PROJECT-F' + PROJECT_FORMAT_ID + '-DATA-END -->\n';
+  function projectDataBegin(formatVersion) {
+    return '<!-- AKARI-PROJECT-F' + formatVersion + '-DATA-BEGIN -->\n```json\n';
+  }
+  function projectDataEnd(formatVersion) {
+    return '\n```\n<!-- AKARI-PROJECT-F' + formatVersion + '-DATA-END -->\n';
+  }
+  const MARKDOWN_BEGIN = projectDataBegin(PROJECT_FORMAT_ID);
+  const MARKDOWN_END = projectDataEnd(PROJECT_FORMAT_ID);
+  const ACCEPTED_PROJECT_CONTRACTS = [
+    { formatVersion: PROJECT_FORMAT_ID, languageContractId: LANGUAGE_CONTRACT_ID },
+    { formatVersion: 5, languageContractId: 4 },
+  ];
 
   function serializeProject(project, assetStore = new AssetStore(), editorState = null) {
     project = { ...wellFormedCopy({ ...project, ...(project.extensions ? { extensions: undefined } : {}) }), ...(project.extensions ? { extensions: project.extensions } : {}) }; // (JSON keeps an extension's state as it is)
     assetStore = withDefaultMascotAsset(project, assetStore);
     const root = serializedRoot(project, assetStore);
-    if(editorState!==null)root.editorState=validateEditorState(madeWellFormed(cloneDesignProject(editorState)),project);
+    if (editorState !== null) root.editorState = validateEditorState(madeWellFormed(cloneDesignProject(editorState)), project);
     validateSerializedProjectStructure(root);
     const payload = JSON.stringify(root, null, 2).replace(
       /[<>&\u2028\u2029]/g,
@@ -29335,6 +29386,21 @@ SOFTWARE.
       throw new AkariError('F504', `ほぞんする ファイルは ${LIMITS.fileBytes / 1048576}MiBまでです`);
     return text;
   }
+  function refuseUnreadableProjectFile(text) {
+    // A file written in an unsupported project format names its format in the data marker.
+    const other = text.match(/<!-- AKARI-PROJECT-F(\d+)-DATA-BEGIN -->/);
+    const otherNumber = other ? Number(other[1]) : NaN;
+    if (other && !ACCEPTED_PROJECT_CONTRACTS.some((c) => c.formatVersion === otherNumber))
+      throw Object.assign(new AkariError(
+        'F502',
+        (otherNumber < PROJECT_FORMAT_ID ? '前の' : 'あたらしい') +
+          ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。',
+      ), { otherFormat: true });
+    throw new AkariError(
+      'F502',
+      '作品の 中身を 読めません。あかりで ほぞんした ファイル（名前が「.akari.md」で おわる ファイル）を えらんで ください',
+    );
+  }
   // options.upgradeExtensions opens a work recorded with an older release of a registered extension
   // (see the extension host's upgradeRequirements); the caller asks the person first.
   async function parseProjectFile(text, options = {}) {
@@ -29344,36 +29410,46 @@ SOFTWARE.
         `作品の ファイルは ${LIMITS.fileBytes / 1048576}MiBまでです`,
       );
     text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-    const begin = text.lastIndexOf(MARKDOWN_BEGIN);
+    let matchedContract = null;
+    let begin = -1;
+    let rawPayload = '';
+    for (const contract of ACCEPTED_PROJECT_CONTRACTS) {
+      const beginMarker = projectDataBegin(contract.formatVersion);
+      const endMarker = projectDataEnd(contract.formatVersion);
+      const found = text.lastIndexOf(beginMarker);
+      if (found >= 0 && text.endsWith(endMarker)) {
+        matchedContract = contract;
+        begin = found;
+        rawPayload = text.slice(found + beginMarker.length, -endMarker.length);
+        break;
+      }
+    }
+    if (!matchedContract) refuseUnreadableProjectFile(text);
     let root;
     try {
-      if (begin < 0 || !text.endsWith(MARKDOWN_END)) throw Error();
       // (read as a work's file; validateSerializedProjectStructure checks it below)
-      root = JSON.parse(text.slice(begin + MARKDOWN_BEGIN.length, -MARKDOWN_END.length));
+      root = JSON.parse(rawPayload);
     } catch (_) {
-      // A file written in another project format names its format in the data marker.
-      const other = text.match(/<!-- AKARI-PROJECT-F(\d+)-DATA-BEGIN -->/);
-      if (other && Number(other[1]) !== PROJECT_FORMAT_ID)
-        throw Object.assign(new AkariError(
-          'F502',
-          (Number(other[1]) < PROJECT_FORMAT_ID ? '前の' : 'あたらしい') +
-            ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。',
-        ), { otherFormat: true });
-      throw new AkariError(
-        'F502',
-        '作品の 中身を 読めません。あかりで ほぞんした ファイル（名前が「.akari.md」で おわる ファイル）を えらんで ください',
-      );
+      refuseUnreadableProjectFile(text);
     }
-    // A work of this project format saved with another language contract (an earlier あかり wrote 4): its sentences may run
-    // otherwise here, so it is not opened, and the child is told it comes from another あかり, as for another format.
-    if (root && typeof root === 'object' && root.schema === 'akari-project' && root.formatVersion === PROJECT_FORMAT_ID &&
-      Number.isSafeInteger(root.languageContractId) && root.languageContractId > 0 && root.languageContractId !== LANGUAGE_CONTRACT_ID)
+    // A work whose language contract differs from what its project format expects is refused with F502.
+    if (root && typeof root === 'object' && !Array.isArray(root) && root.schema === 'akari-project' &&
+      root.formatVersion === matchedContract.formatVersion &&
+      Number.isSafeInteger(root.languageContractId) && root.languageContractId > 0 &&
+      root.languageContractId !== matchedContract.languageContractId)
       throw Object.assign(new AkariError(
         'F502',
-        (root.languageContractId < LANGUAGE_CONTRACT_ID ? '前の' : 'あたらしい') +
+        (root.languageContractId < matchedContract.languageContractId ? '前の' : 'あたらしい') +
           ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。',
       ), { otherFormat: true });
     const recorded = root, unregistered = root && typeof root === 'object' ? unregisteredExtensions(root.extensions) : [];
+    if (matchedContract.formatVersion !== PROJECT_FORMAT_ID && root && typeof root === 'object' && !Array.isArray(root)) {
+      if (root.schema === 'akari-project' && root.formatVersion === matchedContract.formatVersion &&
+        root.languageContractId === matchedContract.languageContractId)
+        root = { ...root, formatVersion: PROJECT_FORMAT_ID, languageContractId: LANGUAGE_CONTRACT_ID };
+      else if (root.formatVersion === PROJECT_FORMAT_ID)
+        root = { ...root, formatVersion: matchedContract.formatVersion };
+    }
     if (options.upgradeExtensions && root && typeof root === 'object' && Object.hasOwn(root, 'extensions'))
       root = { ...root, extensions: EXTENSION_HOST.upgradeRequirements(root.extensions, unregistered).envelope };
     let assetIds;
@@ -29403,7 +29479,7 @@ SOFTWARE.
     delete project.editorState;
     validateAssetReferences(project, store, { serializedAssetIds: assetIds });
     const diagnostics = compileProject(project).errors; refuseDroppedExtensionInUse(unregistered, project, diagnostics);
-    return { project, assetStore: store, diagnostics, ...(root.editorState?{editorState:root.editorState}:{}) };
+    return { project, assetStore: store, diagnostics, ...(root.editorState ? { editorState: root.editorState } : {}) };
   }
   async function validateLoadedAssetRecord(a) {
     const bytes = decodeBase64(a.dataBase64);
@@ -29467,42 +29543,6 @@ SOFTWARE.
       meta,
     };
   }
-  function parseLiteralForData(text, kind) {
-    const s = String(text ?? '').trim();
-    const dummy = { projectData: { variables: [], lists: [] }, components: [], actions: [], functions: [] };
-    // (the names of a work with no data, parts or made blocks: buildSymbols reads no more than these, and no script)
-    const sy = buildSymbols(dummy);
-    // Unquoted ordinary text remains a convenient initial text value. Explicit
-    // literal delimiters and numeric prefixes always undergo the language lexer.
-    if (kind === 'variable' && !/^(?:[「［（(]|条件の答え|[＋+－−-]?[０-９0-9])/.test(s)) return s;
-    const ast = parseExpression(s || '［］', sy, {});
-    const literal = n => {
-      if (['NumberLiteral', 'StringLiteral', 'BooleanLiteral'].includes(n.kind)) return n.value;
-      if (n.kind === 'QuantityLiteral') return quantity(numberInUnit(literal(n.value), n.unit), n.unit);
-      if (n.kind === 'UnitlessRead') return numberValue(literal(n.value));
-      if (n.kind === 'UnaryExpression' && ['NEG', 'POS'].includes(n.op)) {
-        const value = literal(n.value), magnitude = numberValue(value);
-        return quantity(n.op === 'NEG' ? -magnitude : magnitude, unitOf(value));
-      }
-      if (n.kind === 'ListLiteral') return n.items.map(literal);
-      throw new AkariError('R411', 'はじめの 中身には、数や 文字など、決まった ものを 書きます。計算や へんすう・リストの 名前は 使えません。れい：0、こんにちは');
-    };
-    const value = literal(ast);
-    if (kind === 'variable' ? !scalar(value) : !listValue(value))
-      throw new AkariError('R411', kind === 'variable' ? 'へんすう（1つ おぼえる はこ）の はじめの 中身には、数か 文字を 1つだけ 書きます。れい：0' : 'リストの はじめの 中身は、［ ］で かこみ、「、」で 分けて 書きます。れい：［「本」、「かさ」、3］');
-    assertRuntimeValueLimit(value);
-    // (checked above: one value, or a list of values)
-    return value;
-  }
-  function parseDataFormInitial(text,kind,{mode='literal',expectedUnit=null}={}) {
-    if(!['variable','list'].includes(kind)||!['literal','lines'].includes(mode))throw new AkariError('F503','へんすう・リストの 中身の 入れ方が 正しく ありません');
-    let value;
-    if(kind==='list'&&mode==='lines')value=String(text)===''?[]:String(text).replace(/\r\n?/g,'\n').split('\n');
-    else value=parseLiteralForData(text,kind);
-    if(kind==='variable'&&expectedUnit)value=quantity(numberInUnit(value,expectedUnit,'たんいを 決めた へんすうの、はじめの 中身には 数を 入れて ください。れい：0'),expectedUnit);
-    assertRuntimeValueLimit(value);return value;
-  }
-
   // ────────────────────────────────────────────────────────────────────────
   // 08 — The stage view: draws a running work. Portable: the exported player embeds it (08-stage-and-export.ts).
   // ────────────────────────────────────────────────────────────────────────
@@ -46885,7 +46925,6 @@ SOFTWARE.
       updateRunState,
     });
   }
-
   // ────────────────────────────────────────────────────────────────────────
   // 11 — Application commands, the operations no other operation uses: they start from what the child does. Running,
   // saving, opening and exporting, undo and redo, dragging and resizing, part properties, block operations, importing

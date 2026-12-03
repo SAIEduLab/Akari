@@ -8,7 +8,7 @@ import {childUxProvenance} from '../lib/child-ux-observations.mjs';
 import {plan,currentInputs,verifyFrozenInputs,verifyProvenance,verifyNeeds,verifyRetryHistory,verifyManualSession,verifyManualSessions,verifyChildMatrix,verifyChildLanguage,vocabularyCandidates} from '../lib/child-ux-contract.mjs';
 import {matrixControlIds,languageControlIds,staticControlIds,verifyReportPlatform,sealChildBundle,verifyChildAggregate,sealChildShard,mergeChildShards} from '../lib/child-ux-evidence.mjs';
 import {refusedAs} from '../lib/refusal.cjs';
-const [mode,input,output]=process.argv.slice(2),provenance=childUxProvenance(),snapshot=currentInputs();
+const [mode,input,output]=process.argv.slice(2),provenance=childUxProvenance(),controlProvenance={...provenance,run:'00000000001',attempt:'1'},snapshot=currentInputs();
 const read=f=>JSON.parse(fs.readFileSync(f));
 const write=(file,r)=>{assert.ok(file&&!fs.existsSync(file),'fresh result required: '+file);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(r,null,2)+'\n');};
 const controls=(ids,mutations,actual,verify)=>mutations.map((mutate,i)=>{const bad=structuredClone(actual);mutate(bad);assert.throws(()=>verify(bad),refusedAs('child-ux#1/'+mode),ids[i]);return{id:ids[i],rejected:true};});
@@ -32,7 +32,7 @@ function staticControls(){
   verifyNeeds(needs);verifyProvenance(p,provenance);verifyManualSession(manual);verifyRetryHistory(history,{...p,attempt:'2'});
   const rows=[];
   for(const [i,result]of ['missing','failure','skipped','cancelled','timed_out'].entries()){const bad=structuredClone(needs);if(!i)delete bad['acceptance-lane'];else bad['acceptance-lane'].result=result;assert.throws(()=>verifyNeeds(bad),refusedAs('child-ux#2'));rows.push({id:staticControlIds[i],rejected:true});}
-  for(const [i,key]of ['testedCommit','run','attempt'].entries()){const bad=structuredClone(p);bad[key]='wrong';assert.throws(()=>verifyProvenance(bad,provenance),refusedAs('child-ux#3'));rows.push({id:staticControlIds[i+5],rejected:true});}
+  for(const [i,key]of ['testedCommit','run','attempt'].entries()){const bad=structuredClone(controlProvenance);bad[key]='wrong';assert.throws(()=>verifyProvenance(bad,controlProvenance),refusedAs('child-ux#3'));rows.push({id:staticControlIds[i+5],rejected:true});}
   const manualMutations=[s=>{s.events[0].kind='other';},s=>{s.events[0].at=s.events[1].at;},s=>s.assistance.push({kind:'source'}),s=>{s.task='B02';s.solutionProvided=true;s.events[0].kind='intent-only-brief';},s=>s.events.pop(),s=>{s.claimsChildComprehension=true;}];
   rows.push(...controls(staticControlIds.slice(8,14),manualMutations,manual,verifyManualSession));
   rows.push(...controls(staticControlIds.slice(14,16),[h=>h.priorAttempts.pop(),h=>h.priorAttempts[0].head_sha='0'.repeat(40)],history,h=>verifyRetryHistory(h,{...p,attempt:'2'})));
@@ -83,14 +83,14 @@ try{
       r=>display(r).nodes.find(n=>n.schema==='Say').title='待つ',r=>display(r,'B16').nodes.find(n=>n.schema==='BinaryExpression:ADD').title='引く',
       r=>display(r,'B07').nodes.find(n=>n.schema==='Script').title='あかり・「動かす」を おしたとき',
       r=>delete display(r).nodes.find(n=>n.schema==='Say').units,r=>display(r).nodes.find(n=>n.schema==='Say').units[0].text='歩',r=>display(r).nodes.find(n=>n.schema==='Say').units[0].rendered=false,r=>display(r,'B04').nodes.find(n=>n.schema==='RepeatCount').units[0].text='秒'];
-    const rows=controls(matrixControlIds.slice(0,-1),mutations,r,b=>verifyChildMatrix(b,snapshot,provenance,input));
+    const rows=controls(matrixControlIds.slice(0,-1),mutations,{...structuredClone(r),childUxProvenance:structuredClone(controlProvenance)},b=>verifyChildMatrix(b,snapshot,controlProvenance,input));
     assert.throws(()=>verifyChildMatrix(r,snapshot,provenance,input+'.missing-root'),{code:'ERR_ASSERTION',message:'actual task screenshot'});rows.push({id:matrixControlIds.at(-1),rejected:true});
     write(output,{...proof('akari-child-ux-matrix-proof-v1',result,rows),inputSha256:sha(fs.readFileSync(input))});
   }else if(mode==='language'){
     const r=read(input),inventory=vocabularyCandidates(fs.readFileSync(currentProductFile(),'utf8'),r.uiInventoryFrames),result=verifyChildLanguage(r,snapshot,provenance,input,inventory);
     const mutations=[r=>r.results.pop(),r=>r.results[1]=r.results[0],r=>r.status='FAIL',r=>r.snapshot.productSha256='0'.repeat(64),r=>r.environment='wrong',r=>r.childUxProvenance.run='wrong',
       r=>r.results.find(x=>x.id==='CHILD-UI-BLOCK-WORDS').evidence.insertionConceptHints.commandAndBody='',r=>r.uiInventoryFrames[0].rows[0].hit=false,r=>r.uiInventoryFrames.pop(),r=>r.uiInventoryFrames[0].artifact.path='missing.png',r=>r.uiInventoryFrames[0].artifact.sha256='0'.repeat(64)];
-    const rows=controls(languageControlIds.slice(0,11),mutations,r,b=>verifyChildLanguage(b,snapshot,provenance,input,inventory));
+    const rows=controls(languageControlIds.slice(0,11),mutations,{...structuredClone(r),childUxProvenance:structuredClone(controlProvenance)},b=>verifyChildLanguage(b,snapshot,controlProvenance,input,inventory));
     const omitted=structuredClone(inventory);omitted.pop();assert.throws(()=>verifyChildLanguage(r,snapshot,provenance,input,omitted),{code:'ERR_ASSERTION',message:/^unknown vocabulary cannot be dropped or auto-approved\n/});rows.push({id:languageControlIds[11],rejected:true});
     const approved=structuredClone(inventory);approved[0].humanStatus='PASS';assert.throws(()=>verifyChildLanguage(r,snapshot,provenance,input,approved),{code:'ERR_ASSERTION',message:/^unknown vocabulary cannot be dropped or auto-approved\n/});rows.push({id:languageControlIds[12],rejected:true});
     const truncated=structuredClone(r);for(const frame of truncated.uiInventoryFrames)frame.rows=frame.rows.slice(0,1);
