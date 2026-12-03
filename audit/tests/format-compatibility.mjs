@@ -93,7 +93,10 @@ await run('FORMAT-PROJECT-PRODUCER-INDEPENDENT',async()=>{
   assert.ok(upgradedFile.includes('AKARI-PROJECT-F'+contracts.projectFormatVersion+'-DATA-BEGIN'));
   assert.equal((await api.parseProjectFile(upgradedFile)).project.appVersion,currentRelease);
   await assert.rejects(()=>api.parseProjectFile(savedPreviousContract.replace('作品名：','作品名:')),{code:'F512'});
-  await assert.rejects(()=>api.parseProjectFile(savedPrior.replaceAll('AKARI-PROJECT-F'+contracts.projectFormatVersion+'-DATA-','AKARI-PROJECT-F4-DATA-')),error=>error.code==='F502'&&error.otherFormat===true);
+  await assert.rejects(()=>api.parseProjectFile(savedPrior.replaceAll('AKARI-PROJECT-F'+contracts.projectFormatVersion+'-DATA-','AKARI-PROJECT-F4-DATA-')),error=>error.code==='F502'&&!error.otherFormat);
+  await assert.rejects(()=>api.parseProjectFile(savedPrior.replaceAll('AKARI-PROJECT-F'+contracts.projectFormatVersion+'-DATA-','AKARI-PROJECT-F'+(contracts.projectFormatVersion+1)+'-DATA-')),error=>error.code==='F502'&&error.otherFormat===true);
+  await assert.rejects(()=>api.parseProjectFile(savedPrior.replace('"languageContractId": '+contracts.languageContractId,'"languageContractId": '+(contracts.languageContractId-1))),error=>error.code==='F502'&&!error.otherFormat);
+  await assert.rejects(()=>api.parseProjectFile(savedPrior.replace('"languageContractId": '+contracts.languageContractId,'"languageContractId": '+(contracts.languageContractId+1))),error=>error.code==='F502'&&error.otherFormat===true);
   const unfinished=[];
   for(const c of unfinishedSources){
     const loaded=await api.parseProjectFile(api.serializeProject(unfinishedProject(c),api.makeDefaultAssetStore()));

@@ -149,14 +149,13 @@ export function serializeProject(project: Project, assetStore: InstanceType<type
   return text;
 }
 function refuseUnreadableProjectFile(text: string): never {
-  // A file written in an unsupported project format names its format in the data marker.
+  // A file written in a newer project format names its format in the data marker.
   const other = text.match(/<!-- AKARI-PROJECT-F(\d+)-DATA-BEGIN -->/);
   const otherNumber = other ? Number(other[1]) : NaN;
-  if (other && !ACCEPTED_PROJECT_CONTRACTS.some((c) => c.formatVersion === otherNumber))
+  if (other && otherNumber > PROJECT_FORMAT_ID)
     throw Object.assign(new AkariError(
       'F502',
-      (otherNumber < PROJECT_FORMAT_ID ? '前の' : 'あたらしい') +
-        ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。',
+      'あたらしい あかりで ほぞんした 作品なので、この あかりでは 開けないよ。あたらしい あかりで 開いてね。',
     ), { otherFormat: true });
   throw new AkariError(
     'F502',
@@ -198,12 +197,14 @@ export async function parseProjectFile(text: string, options: { upgradeExtension
   if (root && typeof root === 'object' && !Array.isArray(root) && root.schema === 'akari-project' &&
     root.formatVersion === matchedContract.formatVersion &&
     Number.isSafeInteger(root.languageContractId) && root.languageContractId > 0 &&
-    root.languageContractId !== matchedContract.languageContractId)
-    throw Object.assign(new AkariError(
-      'F502',
-      (root.languageContractId < matchedContract.languageContractId ? '前の' : 'あたらしい') +
-        ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。',
-    ), { otherFormat: true });
+    root.languageContractId !== matchedContract.languageContractId) {
+    if (root.languageContractId > matchedContract.languageContractId)
+      throw Object.assign(new AkariError(
+        'F502',
+        'あたらしい あかりで ほぞんした 作品なので、この あかりでは 開けないよ。あたらしい あかりで 開いてね。',
+      ), { otherFormat: true });
+    refuseUnreadableProjectFile('');
+  }
   const recorded = root, unregistered = root && typeof root === 'object' ? unregisteredExtensions(root.extensions) : [];
   if (matchedContract.formatVersion !== PROJECT_FORMAT_ID && root && typeof root === 'object' && !Array.isArray(root)) {
     if (root.schema === 'akari-project' && root.formatVersion === matchedContract.formatVersion &&

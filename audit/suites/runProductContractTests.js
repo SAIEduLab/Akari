@@ -46,12 +46,20 @@ async function runProductContractTests() {
       const loaded = await parseProjectFile(text);
       if (JSON.stringify(loaded.project) !== JSON.stringify(p))
         throw new Error('作品の往復で変化しました');
-      for (const [other, words] of [[4, '前の'], [format + 1, 'あたらしい']]) {
-        const otherFormat = text.replaceAll(marker(format), marker(other));
-        const otherError = await parseProjectFile(otherFormat).then(() => null, (error) => error);
-        if (otherError?.code !== 'F502' || otherError.message !== words + ' あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。')
-          throw new Error('作品形式' + other + 'の作品を F502 で ことわりませんでした');
-      }
+      const olderFormatError = await parseProjectFile(text.replaceAll(marker(format), marker(4))).then(() => null, (error) => error);
+      if (
+        olderFormatError?.code !== 'F502' ||
+        olderFormatError.otherFormat ||
+        olderFormatError.message !== '作品の 中身を 読めません。あかりで ほぞんした ファイル（名前が「.akari.md」で おわる ファイル）を えらんで ください'
+      )
+        throw new Error('作品形式4の作品を通常の F502 で ことわりませんでした');
+      const newerFormatError = await parseProjectFile(text.replaceAll(marker(format), marker(format + 1))).then(() => null, (error) => error);
+      if (
+        newerFormatError?.code !== 'F502' ||
+        newerFormatError.otherFormat !== true ||
+        newerFormatError.message !== 'あたらしい あかりで ほぞんした 作品なので、この あかりでは 開けないよ。あたらしい あかりで 開いてね。'
+      )
+        throw new Error('作品形式' + (format + 1) + 'の作品を F502 で ことわりませんでした');
       const upgradedInput = text
         .replaceAll(PRODUCT_RELEASE, '7.8.9')
         .replaceAll(marker(format), marker(5))

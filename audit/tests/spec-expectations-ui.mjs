@@ -41,15 +41,15 @@ function work(meijinSource=null,extra=[]){
   if(meijinSource!==null){const s={id:'w-meijin',mode:'meijin',targetId:'meijin',event:'start',source:''};p.scripts.push(s);A.updateScriptSource(s,meijinSource,p);}
   return A.serializeProject(p);
 }
-const workFiles={parts:path.join(directory,'parts.akari.md'),meijin:path.join(directory,'meijin.akari.md'),star:path.join(directory,'star.akari.md'),f4:path.join(directory,'format-4.akari.md')};
+const workFiles={parts:path.join(directory,'parts.akari.md'),meijin:path.join(directory,'meijin.akari.md'),star:path.join(directory,'star.akari.md'),f7:path.join(directory,'format-7.akari.md')};
 fs.writeFileSync(workFiles.parts,work());fs.writeFileSync(workFiles.meijin,work(MEIJIN_SOURCE));fs.writeFileSync(workFiles.star,work(null,[['w-hoshi','星']]));
 // CC-416: a work with the two parts 「おじいさん」「おばあさん」 only.
 function kabuWork(){const p=A.makeEmptyProject(),base=p.components.find(c=>c.type==='sprite');
   p.components=[['w-ojii','おじいさん'],['w-obaa','おばあさん']].map(([id,name],i)=>({...structuredClone(base),id,name,x:160+240*i,y:150,w:60,h:60,costumes:[{id:id+'-face',name:'顔',kind:'text',value:'●'}],costumeId:id+'-face'}));
   p.scripts=[];return A.serializeProject(p);}
 workFiles.kabu=path.join(directory,'kabu.akari.md');fs.writeFileSync(workFiles.kabu,kabuWork());
-// CC-297: a saved work whose data marks are the ones of saved-file format 4.
-fs.writeFileSync(workFiles.f4,work().replaceAll('AKARI-PROJECT-F'+A.PROJECT_FORMAT_ID+'-DATA-','AKARI-PROJECT-F4-DATA-'));
+// CC-297: a saved work whose data marks are the ones of saved-file format 7.
+fs.writeFileSync(workFiles.f7,work().replaceAll('AKARI-PROJECT-F'+A.PROJECT_FORMAT_ID+'-DATA-','AKARI-PROJECT-F7-DATA-'));
 
 const browser=await chromium.launch({executablePath:browserPath,headless:true});
 const pageErrors=[],network=[];
@@ -332,12 +332,12 @@ const checks={
       basicTime:[...motion,'MotionCommand:GOTO_PART'].every(id=>basicTimed[id]===1),advanced:all.includes('BuiltinCall:正弦')&&!disabled.length},info:{entry,entryTimed,basicMotion,events,basicTimed,disabled}};},
   'CC-297':async s=>{const p=s.page,before=await p.evaluate(()=>({project:JSON.stringify(Akari.app.project),history:Akari.app.editorState.history,redo:Akari.app.editorState.redo,dirty:Akari.app.editorState.dirty}));
     const menu=p.locator('#projectMenu');if(await menu.getAttribute('open')===null)await menu.locator(':scope > summary').click();
-    const [chooser]=await Promise.all([p.waitForEvent('filechooser'),projectAction(p, 'openBtn')]);await chooser.setFiles(workFiles.f4);
+    const [chooser]=await Promise.all([p.waitForEvent('filechooser'),projectAction(p, 'openBtn')]);await chooser.setFiles(workFiles.f7);
     await p.locator('#openRefusalModal.show').waitFor();const title=await p.locator('#openRefusalTitle').textContent(),message=await p.locator('#openRefusalMessage').textContent(),focusClose=await p.evaluate(()=>document.activeElement?.id);
     await p.click('#openRefusalClose');await p.waitForTimeout(200);
     const focusOpen=await p.evaluate(()=>{const a=document.activeElement;return a?.id==='openBtn'?'openBtn':a?.matches?.('#projectMenu > summary')?'projectMenu':a?.id||a?.tagName;});
     const after=await p.evaluate(()=>({project:JSON.stringify(Akari.app.project),history:Akari.app.editorState.history,redo:Akari.app.editorState.redo,dirty:Akari.app.editorState.dirty}));
-    return {expect:{dialog:bare(title)===bare('この ファイルは 開けなかったよ')&&bare(message)===bare('前の あかりで ほぞんした 作品なので、この あかりでは 開けないよ。その 作品を 作った ときの あかりで 開いてね。'),closeFocused:focusClose==='openRefusalClose',
+    return {expect:{dialog:bare(title)===bare('この ファイルは 開けなかったよ')&&bare(message)===bare('あたらしい あかりで ほぞんした 作品なので、この あかりでは 開けないよ。あたらしい あかりで 開いてね。'),closeFocused:focusClose==='openRefusalClose',
       // 開く sits in the 作品 menu at はじめて; with the menu closed its summary is the 開く control that takes the focus.
       backToOpen:['openBtn','projectMenu'].includes(focusOpen),unchanged:JSON.stringify(after)===JSON.stringify(before)},info:{title,message,focusClose,focusOpen}};},
   // The one view toggle (final call 22): it names the view on the screen, and its accessible name says the same.
