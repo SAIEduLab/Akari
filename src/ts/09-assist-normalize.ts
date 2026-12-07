@@ -20,6 +20,7 @@ export const ASSIST_MAX_DEPTH = 2;
 export const ASSIST_MAX_CLAUSES = 4;
 export const ASSIST_MAX_SKELETONS = 16;
 export const ASSIST_MAX_PARSES = 64;
+export const ASSIST_MAX_FUZZY = 8;
 export const ASSIST_MAX_LINE_CHARS = 300;
 export const ASSIST_MAX_COND_ENDS = 8;
 
@@ -34,6 +35,7 @@ export function assistEscapeRegex(text: string): string {
 export function assistCreateRunState(): AssistRunState {
   return {
     parsesRemaining: ASSIST_MAX_PARSES,
+    fuzzyRemaining: ASSIST_MAX_FUZZY,
     templateCache: new Map<string, AssistCanonical | null>(),
     workCheckCache: new Map<string, AssistWorkCheckBaseline>(),
   };

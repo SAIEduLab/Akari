@@ -1,10 +1,11 @@
 import { buildSymbols } from './03-default-assets.ts';
-import { parseExpression } from './04-syntax-expressions.ts';
+import { SENTENCE_FORMS, parseExpression, sentenceRoleSlots } from './04-syntax-expressions.ts';
 import { SENTENCE_TE_FORMS } from './04-syntax-sentences.ts';
 import { parseScript } from './04-syntax-scripts.ts';
-import { BLOCK_SCHEMA_BY_ID, blockDecode, blockEncode, createBlock } from './05-command-presentation.ts';
+import { BLOCK_SCHEMAS, BLOCK_SCHEMA_BY_ID, blockDecode, blockEncode, createBlock } from './05-command-presentation.ts';
 import { formatExpression, formatScript } from './06-source-formatting.ts';
 import { normalizeSearchText, searchReading } from './09-editor-sessions.ts';
+import type { AssistNameKind, SoftScoreResult, SoftSearchEntry, SoftSearchIndex, SoftSlotFacts } from '../types/assist.d.ts';
 import type { BlockTree } from '../types/blocks.d.ts';
 import type { Hint, SearchIntent } from '../types/editor.d.ts';
 import type { ParseContext } from '../types/parse.d.ts';
@@ -1328,4 +1329,243 @@ export function searchIntent(value: unknown, context: { targetType?: string | nu
     return {schemaId:'ListInsert', ...(Number.isSafeInteger(index) && index! >= 1 ? {index} : {})};
   }
   return null;
+}
+
+const SOFT_BIGRAM_CACHE = new Map<string, Set<string>>();
+const SOFT_INDEX_CACHE = new WeakMap<object, SoftSearchIndex>();
+const SOFT_FORM_TERMS_CACHE = new WeakMap<object, Map<string, string[]>>();
+const SOFT_STRUCTURAL_SCHEMAS = new Set([
+  'IfStatement', 'RepeatCount', 'RepeatWhile', 'RepeatUntil', 'Forever', 'ForEach', 'WaitUntil', 'ContinuousRule', 'Break', 'Continue',
+]);
+const SOFT_TEXT_SCHEMAS = new Set([
+  'Say', 'Ask', 'Broadcast', 'BroadcastAndWait', 'LooksCommand:SET_SELF_TEXT', 'LooksCommand:SET_TARGET_TEXT',
+  'LooksCommand:SET_INPUT', 'Assignment', 'ListAppend', 'ListInsert', 'ListReplace', 'LocalVariableDeclaration', 'ReturnStatement',
+]);
+const SOFT_SLOT_NAME_KINDS: Partial<Record<string, AssistNameKind>> = {
+  音: 'sound', すがた: 'costume', はいけい: 'backdrop', 部品: 'part', 入力らん: 'part',
+  行く相手: 'part', 向く相手: 'part', コピーの元: 'part', リスト: 'list', 調べるリスト: 'list', かえるもの: 'variable',
+};
+
+export function softSlotNameKind(label: string): AssistNameKind | undefined {
+  return SOFT_SLOT_NAME_KINDS[label];
+}
+
+export function readingBigrams(text: unknown): Set<string> {
+  const cleaned = searchReading(text).replace(/[、。「」『』【】（）()\[\]・\s]/g, '');
+  const cached = SOFT_BIGRAM_CACHE.get(cleaned);
+  if (cached) return cached;
+  const chars = [...cleaned];
+  const out = new Set<string>();
+  if (chars.length >= 3) {
+    for (let i = 0; i < chars.length - 1; i++) out.add(chars[i] + chars[i + 1]);
+  }
+  if (SOFT_BIGRAM_CACHE.size >= 4000) SOFT_BIGRAM_CACHE.clear();
+  SOFT_BIGRAM_CACHE.set(cleaned, out);
+  return out;
+}
+
+function diceBigrams(a: Set<string>, b: Set<string>): { dice: number; shared: number } {
+  if (!a.size || !b.size) return { dice: 0, shared: 0 };
+  let shared = 0;
+  for (const bg of a) if (b.has(bg)) shared++;
+  return { dice: (2 * shared) / (a.size + b.size), shared };
+}
+
+function softSentenceFormTerms(schemaId: string): readonly string[] {
+  let table = SOFT_FORM_TERMS_CACHE.get(SENTENCE_FORMS);
+  if (!table) {
+    table = new Map<string, string[]>();
+    for (const form of SENTENCE_FORMS) {
+      const key = form.op ? form.kind + ':' + form.op : form.kind;
+      const list = table.get(key) || [];
+      if (form.intent) list.push(form.intent);
+      if (form.verbForms?.length) list.push(...form.verbForms);
+      if (form.nounForms?.length) list.push(...form.nounForms.filter(w => w !== '動く対象'));
+      if (form.acceptedReadings?.length) list.push(...form.acceptedReadings);
+      table.set(key, list);
+    }
+    SOFT_FORM_TERMS_CACHE.set(SENTENCE_FORMS, table);
+  }
+  return table.get(schemaId) || table.get(schemaId.split(':')[0]) || [];
+}
+
+export function buildSoftSearchIndex(key: object, items: readonly { id: string; schemaId: string; terms: readonly string[] }[]): SoftSearchIndex {
+  const cached = SOFT_INDEX_CACHE.get(key);
+  if (cached) return cached;
+  const entries: SoftSearchEntry[] = [];
+  const df = new Map<string, number>();
+  let totalLen = 0;
+  for (const item of items) {
+    const schemaKind = item.schemaId.split(':')[0];
+    const extraSynonyms = BLOCK_SEARCH_SYNONYMS[item.schemaId] || BLOCK_SEARCH_SYNONYMS[schemaKind] || [];
+    const formTerms = softSentenceFormTerms(item.schemaId);
+    const seenTerms = new Set<string>();
+    const termBigrams: Set<string>[] = [];
+    const docBigrams = new Map<string, number>();
+    let docLen = 0;
+    for (const raw of [...item.terms, ...extraSynonyms, ...formTerms]) {
+      if (!raw || seenTerms.has(raw)) continue;
+      seenTerms.add(raw);
+      const bgs = readingBigrams(raw);
+      if (bgs.size < 2) continue;
+      termBigrams.push(bgs);
+      for (const bg of bgs) {
+        docBigrams.set(bg, (docBigrams.get(bg) || 0) + 1);
+        docLen++;
+      }
+    }
+    for (const bg of docBigrams.keys()) df.set(bg, (df.get(bg) || 0) + 1);
+    totalLen += docLen;
+    entries.push({ id: item.id, schemaId: item.schemaId, termBigrams, docBigrams, docLen });
+  }
+  const index: SoftSearchIndex = {
+    entries,
+    df,
+    avgdl: totalLen / Math.max(1, entries.length),
+    docCount: entries.length,
+  };
+  SOFT_INDEX_CACHE.set(key, index);
+  return index;
+}
+
+export function buildBlockSchemaSoftIndex(): SoftSearchIndex {
+  const cached = SOFT_INDEX_CACHE.get(BLOCK_SCHEMAS);
+  if (cached) return cached;
+  return buildSoftSearchIndex(
+    BLOCK_SCHEMAS,
+    BLOCK_SCHEMAS.filter(s => !s.draftOnly && ['statement', 'expression'].includes(s.category)).map(s => ({
+      id: s.id,
+      schemaId: s.id,
+      terms: [s.label, s.palette],
+    })),
+  );
+}
+
+export function evaluateSoftSlotFit(schemaId: string, facts: SoftSlotFacts): number | null {
+  if (/(?:くり返|繰り返|くりかえ|もし|まで|あいだ)/.test(facts.plainText) && !SOFT_STRUCTURAL_SCHEMAS.has(schemaId)) return null;
+  const schema = BLOCK_SCHEMA_BY_ID.get(schemaId);
+  if (!schema) return null;
+  const op = schemaId.includes(':') ? schemaId.slice(schemaId.indexOf(':') + 1) : undefined;
+  const slots = sentenceRoleSlots(schema.kind, op);
+  const allowedUnits = new Set<string>();
+  for (const s of slots) {
+    if (s.unit) allowedUnits.add(s.unit);
+    if (s.label === 'いくつ') allowedUnits.add('つ');
+    if (s.label === '音の高さ') allowedUnits.add('段階');
+  }
+  if (schema.kind === 'Say') allowedUnits.add('秒');
+  if (schema.kind === 'CloneCommand' && (op === 'CREATE_SELF' || op === 'CREATE_TARGET')) {
+    allowedUnits.add('count');
+    allowedUnits.add('つ');
+  }
+  let fit = 0;
+  for (const u of facts.units) {
+    if (!allowedUnits.has(u)) return null;
+    fit += 1;
+  }
+  if (facts.hasStrings && SOFT_TEXT_SCHEMAS.has(schemaId)) {
+    const stringSlots = slots.filter(s => s.type === 'expression' && !s.unit && !softSlotNameKind(s.label)).length;
+    if (stringSlots === 1) fit += 1;
+  }
+  const slotNameKinds = new Set<AssistNameKind>();
+  for (const s of slots) {
+    const kind = softSlotNameKind(s.label);
+    if (kind) slotNameKinds.add(kind);
+  }
+  if (schemaId === 'VariableRead' || ['Say', 'ReturnStatement', 'LooksCommand:SET_TARGET_TEXT'].includes(schemaId)) slotNameKinds.add('variable');
+  if (schemaId === 'UserActionCall') slotNameKinds.add('action');
+  if (schemaId === 'UserFunctionCall') slotNameKinds.add('function');
+  if (facts.nameKinds.length) {
+    let matchedKind = false;
+    for (const nk of facts.nameKinds) {
+      if (slotNameKinds.has(nk) || (slotNameKinds.has('variable') && ['list', 'argument', 'local'].includes(nk))) {
+        fit += 1;
+        matchedKind = true;
+      }
+    }
+    if (!matchedKind && slotNameKinds.size > 0 && facts.nameKinds.some(nk => ['sound', 'costume', 'backdrop', 'list'].includes(nk))) {
+      return null;
+    }
+  }
+  return fit;
+}
+
+export function rankSoftSearchEntries(
+  query: string,
+  index: SoftSearchIndex,
+  facts: SoftSlotFacts,
+  allowedIds?: Set<string> | null,
+): SoftScoreResult[] {
+  const stripped = query.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, '').replace(/\d+(?:\.\d+)?(?:歩|秒|度|％|回|番目|Hz|つ|段階)?/g, '');
+  const variantInputs = [...new Set([query, ...searchQueryVariants(query), ...(stripped && stripped !== query ? [stripped, ...searchQueryVariants(stripped)] : [])])];
+  const querySets: Set<string>[] = [];
+  const seenKeys = new Set<string>();
+  for (const v of variantInputs) {
+    const bgs = readingBigrams(v);
+    if (bgs.size < 2) continue;
+    const key = [...bgs].join(',');
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      querySets.push(bgs);
+    }
+  }
+  if (!querySets.length) return [];
+  const out: SoftScoreResult[] = [];
+  const k1 = 1.2;
+  const b = 0.75;
+  const avgdl = Math.max(1, index.avgdl);
+  for (let order = 0; order < index.entries.length; order++) {
+    const entry = index.entries[order];
+    if (allowedIds && !allowedIds.has(entry.id)) continue;
+    if (!entry.termBigrams.length) continue;
+    let bestDice = 0;
+    let bestShared = 0;
+    let bestBm25 = 0;
+    for (const qSet of querySets) {
+      for (const tSet of entry.termBigrams) {
+        const pair = diceBigrams(qSet, tSet);
+        if (pair.dice > bestDice || (pair.dice === bestDice && pair.shared > bestShared)) {
+          bestDice = pair.dice;
+          bestShared = pair.shared;
+        }
+      }
+      let bm25 = 0;
+      for (const bg of qSet) {
+        const tf = entry.docBigrams.get(bg) || 0;
+        if (!tf) continue;
+        const d = index.df.get(bg) || 0;
+        const idf = Math.log(1 + (index.docCount - d + 0.5) / (d + 0.5));
+        bm25 += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (entry.docLen / avgdl))));
+      }
+      if (bm25 > bestBm25) bestBm25 = bm25;
+    }
+    if (bestDice < 0.6 || bestShared < 2) continue;
+    const slotFit = evaluateSoftSlotFit(entry.schemaId, facts);
+    if (slotFit === null) continue;
+    out.push({ id: entry.id, schemaId: entry.schemaId, dice: bestDice, shared: bestShared, bm25: bestBm25, slotFit, order });
+  }
+  out.sort((a, b) =>
+    Math.round(b.dice * 1000) - Math.round(a.dice * 1000) ||
+    b.slotFit - a.slotFit ||
+    b.bm25 - a.bm25 ||
+    a.order - b.order,
+  );
+  return out;
+}
+
+export function hasNegatedClause(text: string): boolean {
+  const plain = text
+    .replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, '')
+    .replace(/(?:何|なに)も(?:しない|せず|ない|しなくてよい)(?:[よねのぞわっ！!]|ように|から|けど|けれど|のに|こと|はず)?/g, '')
+    .replace(/(?:みえ|見え)なく(?:なる|なっ|なれ)/g, '');
+  if (/(?:ません|ないで|なく(?:て|なる)|しない|できない|やらない)/.test(plain)) return true;
+  if (/(?:[あ-んァ-ヶ一-龠]な(?:い|かった)|(?:ない|[うくぐすつぬぶむる]な))(?:[よねのぞわっ！!]|ように|から|けど|けれど|のに|こと|はず)?(?:[、。\s]|$)/.test(plain)) return true;
+  if (/(?:せずに|(?:動か|うごか|進ま|すすま|回ら|まわら|待た|また|言わ|いわ|話さ|はなさ|鳴らさ|ならさ|消さ|けさ|消え|きえ|変え|かえ|ふやさ|増やさ|へらさ|減らさ|飛ば|とば|止まら|とまら|止め|とめ|作ら|つくら|入れ|いれ|出さ|ださ|引か|ひか|書か|かか|向か|むか|戻ら|もどら|ふれ|触れ|さわ|触|おさ|押さ|見|み|きか|聞か|歩か|あるか|走ら|はしら|落ち|おち)ず(?:に|[、。\s]|$))/.test(plain)) return true;
+  if (/せず(?:[、。\s]|$)/.test(plain)) return true;
+  return false;
+}
+
+export function hasNegatedCondition(text: string): boolean {
+  const plain = text.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, '');
+  return /(?:ない|なければ|なかったら|なく(?:て|な)|でない|じゃない|じゃなかった|ちがう|違う|ません)/.test(plain);
 }

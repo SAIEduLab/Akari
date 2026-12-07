@@ -7061,7 +7061,7 @@ body[data-meijin-level="on"] #sampleBtn { display:none !important; }
 (() => {
   'use strict';
   // Release labels identify the producer; data contracts determine acceptance.
-  const PRODUCT_RELEASE = '2.0.0';
+  const PRODUCT_RELEASE = '2.0.1';
   function productLabel(compact = false) {
     return `あかり${compact ? '' : ' '}${PRODUCT_RELEASE}`;
   }
@@ -34094,6 +34094,245 @@ SOFTWARE.
     return null;
   }
 
+  const SOFT_BIGRAM_CACHE = new Map();
+  const SOFT_INDEX_CACHE = new WeakMap();
+  const SOFT_FORM_TERMS_CACHE = new WeakMap();
+  const SOFT_STRUCTURAL_SCHEMAS = new Set([
+    'IfStatement', 'RepeatCount', 'RepeatWhile', 'RepeatUntil', 'Forever', 'ForEach', 'WaitUntil', 'ContinuousRule', 'Break', 'Continue',
+  ]);
+  const SOFT_TEXT_SCHEMAS = new Set([
+    'Say', 'Ask', 'Broadcast', 'BroadcastAndWait', 'LooksCommand:SET_SELF_TEXT', 'LooksCommand:SET_TARGET_TEXT',
+    'LooksCommand:SET_INPUT', 'Assignment', 'ListAppend', 'ListInsert', 'ListReplace', 'LocalVariableDeclaration', 'ReturnStatement',
+  ]);
+  const SOFT_SLOT_NAME_KINDS = {
+    音: 'sound', すがた: 'costume', はいけい: 'backdrop', 部品: 'part', 入力らん: 'part',
+    行く相手: 'part', 向く相手: 'part', コピーの元: 'part', リスト: 'list', 調べるリスト: 'list', かえるもの: 'variable',
+  };
+
+  function softSlotNameKind(label) {
+    return SOFT_SLOT_NAME_KINDS[label];
+  }
+
+  function readingBigrams(text) {
+    const cleaned = searchReading(text).replace(/[、。「」『』【】（）()\[\]・\s]/g, '');
+    const cached = SOFT_BIGRAM_CACHE.get(cleaned);
+    if (cached) return cached;
+    const chars = [...cleaned];
+    const out = new Set();
+    if (chars.length >= 3) {
+      for (let i = 0; i < chars.length - 1; i++) out.add(chars[i] + chars[i + 1]);
+    }
+    if (SOFT_BIGRAM_CACHE.size >= 4000) SOFT_BIGRAM_CACHE.clear();
+    SOFT_BIGRAM_CACHE.set(cleaned, out);
+    return out;
+  }
+
+  function diceBigrams(a, b) {
+    if (!a.size || !b.size) return { dice: 0, shared: 0 };
+    let shared = 0;
+    for (const bg of a) if (b.has(bg)) shared++;
+    return { dice: (2 * shared) / (a.size + b.size), shared };
+  }
+
+  function softSentenceFormTerms(schemaId) {
+    let table = SOFT_FORM_TERMS_CACHE.get(SENTENCE_FORMS);
+    if (!table) {
+      table = new Map();
+      for (const form of SENTENCE_FORMS) {
+        const key = form.op ? form.kind + ':' + form.op : form.kind;
+        const list = table.get(key) || [];
+        if (form.intent) list.push(form.intent);
+        if (form.verbForms?.length) list.push(...form.verbForms);
+        if (form.nounForms?.length) list.push(...form.nounForms.filter(w => w !== '動く対象'));
+        if (form.acceptedReadings?.length) list.push(...form.acceptedReadings);
+        table.set(key, list);
+      }
+      SOFT_FORM_TERMS_CACHE.set(SENTENCE_FORMS, table);
+    }
+    return table.get(schemaId) || table.get(schemaId.split(':')[0]) || [];
+  }
+
+  function buildSoftSearchIndex(key, items) {
+    const cached = SOFT_INDEX_CACHE.get(key);
+    if (cached) return cached;
+    const entries = [];
+    const df = new Map();
+    let totalLen = 0;
+    for (const item of items) {
+      const schemaKind = item.schemaId.split(':')[0];
+      const extraSynonyms = BLOCK_SEARCH_SYNONYMS[item.schemaId] || BLOCK_SEARCH_SYNONYMS[schemaKind] || [];
+      const formTerms = softSentenceFormTerms(item.schemaId);
+      const seenTerms = new Set();
+      const termBigrams = [];
+      const docBigrams = new Map();
+      let docLen = 0;
+      for (const raw of [...item.terms, ...extraSynonyms, ...formTerms]) {
+        if (!raw || seenTerms.has(raw)) continue;
+        seenTerms.add(raw);
+        const bgs = readingBigrams(raw);
+        if (bgs.size < 2) continue;
+        termBigrams.push(bgs);
+        for (const bg of bgs) {
+          docBigrams.set(bg, (docBigrams.get(bg) || 0) + 1);
+          docLen++;
+        }
+      }
+      for (const bg of docBigrams.keys()) df.set(bg, (df.get(bg) || 0) + 1);
+      totalLen += docLen;
+      entries.push({ id: item.id, schemaId: item.schemaId, termBigrams, docBigrams, docLen });
+    }
+    const index = {
+      entries,
+      df,
+      avgdl: totalLen / Math.max(1, entries.length),
+      docCount: entries.length,
+    };
+    SOFT_INDEX_CACHE.set(key, index);
+    return index;
+  }
+
+  function buildBlockSchemaSoftIndex() {
+    const cached = SOFT_INDEX_CACHE.get(BLOCK_SCHEMAS);
+    if (cached) return cached;
+    return buildSoftSearchIndex(
+      BLOCK_SCHEMAS,
+      BLOCK_SCHEMAS.filter(s => !s.draftOnly && ['statement', 'expression'].includes(s.category)).map(s => ({
+        id: s.id,
+        schemaId: s.id,
+        terms: [s.label, s.palette],
+      })),
+    );
+  }
+
+  function evaluateSoftSlotFit(schemaId, facts) {
+    if (/(?:くり返|繰り返|くりかえ|もし|まで|あいだ)/.test(facts.plainText) && !SOFT_STRUCTURAL_SCHEMAS.has(schemaId)) return null;
+    const schema = BLOCK_SCHEMA_BY_ID.get(schemaId);
+    if (!schema) return null;
+    const op = schemaId.includes(':') ? schemaId.slice(schemaId.indexOf(':') + 1) : undefined;
+    const slots = sentenceRoleSlots(schema.kind, op);
+    const allowedUnits = new Set();
+    for (const s of slots) {
+      if (s.unit) allowedUnits.add(s.unit);
+      if (s.label === 'いくつ') allowedUnits.add('つ');
+      if (s.label === '音の高さ') allowedUnits.add('段階');
+    }
+    if (schema.kind === 'Say') allowedUnits.add('秒');
+    if (schema.kind === 'CloneCommand' && (op === 'CREATE_SELF' || op === 'CREATE_TARGET')) {
+      allowedUnits.add('count');
+      allowedUnits.add('つ');
+    }
+    let fit = 0;
+    for (const u of facts.units) {
+      if (!allowedUnits.has(u)) return null;
+      fit += 1;
+    }
+    if (facts.hasStrings && SOFT_TEXT_SCHEMAS.has(schemaId)) {
+      const stringSlots = slots.filter(s => s.type === 'expression' && !s.unit && !softSlotNameKind(s.label)).length;
+      if (stringSlots === 1) fit += 1;
+    }
+    const slotNameKinds = new Set();
+    for (const s of slots) {
+      const kind = softSlotNameKind(s.label);
+      if (kind) slotNameKinds.add(kind);
+    }
+    if (schemaId === 'VariableRead' || ['Say', 'ReturnStatement', 'LooksCommand:SET_TARGET_TEXT'].includes(schemaId)) slotNameKinds.add('variable');
+    if (schemaId === 'UserActionCall') slotNameKinds.add('action');
+    if (schemaId === 'UserFunctionCall') slotNameKinds.add('function');
+    if (facts.nameKinds.length) {
+      let matchedKind = false;
+      for (const nk of facts.nameKinds) {
+        if (slotNameKinds.has(nk) || (slotNameKinds.has('variable') && ['list', 'argument', 'local'].includes(nk))) {
+          fit += 1;
+          matchedKind = true;
+        }
+      }
+      if (!matchedKind && slotNameKinds.size > 0 && facts.nameKinds.some(nk => ['sound', 'costume', 'backdrop', 'list'].includes(nk))) {
+        return null;
+      }
+    }
+    return fit;
+  }
+
+  function rankSoftSearchEntries(
+    query,
+    index,
+    facts,
+    allowedIds,
+  ) {
+    const stripped = query.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, '').replace(/\d+(?:\.\d+)?(?:歩|秒|度|％|回|番目|Hz|つ|段階)?/g, '');
+    const variantInputs = [...new Set([query, ...searchQueryVariants(query), ...(stripped && stripped !== query ? [stripped, ...searchQueryVariants(stripped)] : [])])];
+    const querySets = [];
+    const seenKeys = new Set();
+    for (const v of variantInputs) {
+      const bgs = readingBigrams(v);
+      if (bgs.size < 2) continue;
+      const key = [...bgs].join(',');
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        querySets.push(bgs);
+      }
+    }
+    if (!querySets.length) return [];
+    const out = [];
+    const k1 = 1.2;
+    const b = 0.75;
+    const avgdl = Math.max(1, index.avgdl);
+    for (let order = 0; order < index.entries.length; order++) {
+      const entry = index.entries[order];
+      if (allowedIds && !allowedIds.has(entry.id)) continue;
+      if (!entry.termBigrams.length) continue;
+      let bestDice = 0;
+      let bestShared = 0;
+      let bestBm25 = 0;
+      for (const qSet of querySets) {
+        for (const tSet of entry.termBigrams) {
+          const pair = diceBigrams(qSet, tSet);
+          if (pair.dice > bestDice || (pair.dice === bestDice && pair.shared > bestShared)) {
+            bestDice = pair.dice;
+            bestShared = pair.shared;
+          }
+        }
+        let bm25 = 0;
+        for (const bg of qSet) {
+          const tf = entry.docBigrams.get(bg) || 0;
+          if (!tf) continue;
+          const d = index.df.get(bg) || 0;
+          const idf = Math.log(1 + (index.docCount - d + 0.5) / (d + 0.5));
+          bm25 += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (entry.docLen / avgdl))));
+        }
+        if (bm25 > bestBm25) bestBm25 = bm25;
+      }
+      if (bestDice < 0.6 || bestShared < 2) continue;
+      const slotFit = evaluateSoftSlotFit(entry.schemaId, facts);
+      if (slotFit === null) continue;
+      out.push({ id: entry.id, schemaId: entry.schemaId, dice: bestDice, shared: bestShared, bm25: bestBm25, slotFit, order });
+    }
+    out.sort((a, b) =>
+      Math.round(b.dice * 1000) - Math.round(a.dice * 1000) ||
+      b.slotFit - a.slotFit ||
+      b.bm25 - a.bm25 ||
+      a.order - b.order,
+    );
+    return out;
+  }
+
+  function hasNegatedClause(text) {
+    const plain = text
+      .replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, '')
+      .replace(/(?:何|なに)も(?:しない|せず|ない|しなくてよい)(?:[よねのぞわっ！!]|ように|から|けど|けれど|のに|こと|はず)?/g, '')
+      .replace(/(?:みえ|見え)なく(?:なる|なっ|なれ)/g, '');
+    if (/(?:ません|ないで|なく(?:て|なる)|しない|できない|やらない)/.test(plain)) return true;
+    if (/(?:[あ-んァ-ヶ一-龠]な(?:い|かった)|(?:ない|[うくぐすつぬぶむる]な))(?:[よねのぞわっ！!]|ように|から|けど|けれど|のに|こと|はず)?(?:[、。\s]|$)/.test(plain)) return true;
+    if (/(?:せずに|(?:動か|うごか|進ま|すすま|回ら|まわら|待た|また|言わ|いわ|話さ|はなさ|鳴らさ|ならさ|消さ|けさ|消え|きえ|変え|かえ|ふやさ|増やさ|へらさ|減らさ|飛ば|とば|止まら|とまら|止め|とめ|作ら|つくら|入れ|いれ|出さ|ださ|引か|ひか|書か|かか|向か|むか|戻ら|もどら|ふれ|触れ|さわ|触|おさ|押さ|見|み|きか|聞か|歩か|あるか|走ら|はしら|落ち|おち)ず(?:に|[、。\s]|$))/.test(plain)) return true;
+    if (/せず(?:[、。\s]|$)/.test(plain)) return true;
+    return false;
+  }
+
+  function hasNegatedCondition(text) {
+    const plain = text.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, '');
+    return /(?:ない|なければ|なかったら|なく(?:て|な)|でない|じゃない|じゃなかった|ちがう|違う|ません)/.test(plain);
+  }
+
   // ────────────────────────────────────────────────────────────────────────
   // 09 — Code assist stage 0: token protection lattice and normalization
   // ────────────────────────────────────────────────────────────────────────
@@ -34104,6 +34343,7 @@ SOFTWARE.
   const ASSIST_MAX_CLAUSES = 4;
   const ASSIST_MAX_SKELETONS = 16;
   const ASSIST_MAX_PARSES = 64;
+  const ASSIST_MAX_FUZZY = 8;
   const ASSIST_MAX_LINE_CHARS = 300;
   const ASSIST_MAX_COND_ENDS = 8;
 
@@ -34118,6 +34358,7 @@ SOFTWARE.
   function assistCreateRunState() {
     return {
       parsesRemaining: ASSIST_MAX_PARSES,
+      fuzzyRemaining: ASSIST_MAX_FUZZY,
       templateCache: new Map(),
       workCheckCache: new Map(),
     };
@@ -35062,7 +35303,7 @@ SOFTWARE.
     const tree = JSON.stringify(ast, (key, value) => key === 'sourceSpan' ? undefined : value);
 
     // 1. Repetition & count preservation
-    const isBreakPhrase = /くり返しを(?:やめる|ぬける|抜ける|終える|おえる|止める|とめる)/.test(plain) || /このくり返しを終え/.test(plain);
+    const isBreakPhrase = /(?:くり返し|くりかえし)を?(?:やめる|ぬける|抜ける|終える|おえる|止める|とめる)/.test(plain) || /この(?:くり返し|くりかえし)を終え/.test(plain);
     const repeatCountMatch = /(?<![一二三四五六七八九十\d])(\d+)回(?:くり返|繰返|くりかえ|する|行う|やる|実行|ループ|リピート)/.exec(plain) ||
       /(?:のを|ことを|これらを|これを|この(?:二つ|2つ|ふたつ|三つ|3つ|みっつ)を)(\d+)回/.exec(plain);
     if (!isBreakPhrase && repeatCountMatch) {
@@ -35213,6 +35454,240 @@ SOFTWARE.
   // Something done until then (星にふれるまで右に動く, not 〜まで待つ, 〜まで止まる or 〜まで alone).
   const assistDoneUntil = (written, project) =>
     assistConditionEnds(written, project).some(at => written.slice(at - 2, at) === 'まで' && /^、?\s*[^。\s]/.test(written.slice(at)) && !/^、?\s*(?:ずっと)?(?:待|ま[つちっ]|止ま|とま)/.test(written.slice(at)));
+
+  function assistAstHasSemanticErrors(
+    ast,
+    project,
+    ctx,
+    allowFunctionMissingReturn = false,
+  ) {
+    const definition = typeof ctx.definition === 'object' ? ctx.definition : null;
+    const kind = ctx.definitionKind ?? null;
+    const targetId = kind ? null : ctx.targetId ?? 'stage';
+    const targetType = kind ? null : ctx.targetType ?? project.components.find(c => c.id === targetId)?.type ?? 'stage';
+    const diagnostics = [];
+    try {
+      documentSyntaxItems(
+        ast,
+        'script:near',
+        { ownerId: targetId ?? 'stage', targetId, targetType, event: kind ? null : ctx.event ?? 'start', args: ctx.args ?? [], definition, definitionKind: kind },
+        project,
+        diagnostics,
+      );
+      diagnostics.push(...analyzeAst(ast, project, { ...ctx, targetId: targetId ?? 'stage', targetType: targetType ?? 'stage', definition }));
+    } catch {
+      return true;
+    }
+    const filtered = allowFunctionMissingReturn && kind === 'function'
+      ? diagnostics.filter(d => !(d.code === 'S306' && d.message.includes('いちばん 下の 行は')))
+      : diagnostics;
+    return filtered.length > 0;
+  }
+
+  function collectAstNumbers(node, out, unit = null) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectAstNumbers(item, out, unit);
+      return;
+    }
+    const n = node;
+    if (n.kind === 'QuantityLiteral') {
+      collectAstNumbers(n.value, out, typeof n.unit === 'string' ? n.unit : null);
+      return;
+    }
+    if (n.kind === 'ListRead') {
+      collectAstNumbers(n.list, out, null);
+      collectAstNumbers(n.index, out, '番目');
+      return;
+    }
+    if (n.kind === 'BuiltinCall' && n.name === 'STRING_CHAR' && Array.isArray(n.args)) {
+      collectAstNumbers(n.args[0], out, null);
+      collectAstNumbers(n.args[1], out, '番目');
+      return;
+    }
+    if (n.kind === 'LooksCommand' && (n.op === 'FORWARD_LAYERS' || n.op === 'BACKWARD_LAYERS') && Array.isArray(n.args)) {
+      collectAstNumbers(n.args[0], out, 'つ');
+      for (const rest of n.args.slice(1)) collectAstNumbers(rest, out, null);
+      return;
+    }
+    if (n.kind === 'SoundCommand' && (n.op === 'PITCH_UP' || n.op === 'PITCH_DOWN') && Array.isArray(n.args)) {
+      collectAstNumbers(n.args[0], out, '段階');
+      for (const rest of n.args.slice(1)) collectAstNumbers(rest, out, null);
+      return;
+    }
+    if (n.kind === 'CloneCommand' && n.count) {
+      collectAstNumbers(n.args, out, null);
+      collectAstNumbers(n.count, out, 'つ');
+      return;
+    }
+    if (n.kind === 'UnaryExpression' && n.op === 'NEG' && n.value?.kind === 'NumberLiteral') {
+      out.push({ value: -Number(n.value.value), unit });
+      return;
+    }
+    if (n.kind === 'NumberLiteral' && typeof n.value === 'number') {
+      out.push({ value: n.value, unit });
+      return;
+    }
+    for (const [k, v] of Object.entries(n)) {
+      if (k !== 'sourceSpan' && v && typeof v === 'object') collectAstNumbers(v, out, null);
+    }
+  }
+
+  function sameAssistUnit(written, astUnit) {
+    return written === astUnit || (written === 'count' && astUnit === 'つ') || (written === 'つ' && astUnit === 'count');
+  }
+
+  function textMentionsTarget(rawText, value) {
+    if (!value) return false;
+    if (rawText.includes(value)) return true;
+    if (value === '端') return /はし|端/.test(rawText);
+    if (value === 'マウス') return /まうす|マウス/.test(rawText);
+    return false;
+  }
+
+  function textMentionsKey(rawText, canonicalKey) {
+    if (!canonicalKey) return false;
+    const reading = searchReading(rawText);
+    const norm = rawText.normalize('NFKC').toLowerCase();
+    const names = new Set([canonicalKey, keySurface(canonicalKey)]);
+    for (const [alias, target] of Object.entries(KEY_ALIASES)) {
+      if (target === canonicalKey) names.add(alias);
+    }
+    for (const name of names) {
+      if (!name) continue;
+      if (rawText.includes(name) || norm.includes(name.normalize('NFKC').toLowerCase())) return true;
+      const nameReading = searchReading(name);
+      if (nameReading && reading.includes(nameReading)) return true;
+    }
+    return false;
+  }
+
+  // Strict semantic & provenance verification for a single rescued/compound action clause.
+  function assistValidateActionClause(
+    actionRaw,
+    candidateText,
+    candidateAst,
+    project,
+    ctx,
+  ) {
+    if (hasNegatedClause(actionRaw)) return false;
+    const stmt = candidateAst.body?.[0];
+    if (!stmt || candidateAst.body.length !== 1) return false;
+    const symbols = ctx.symbols || buildSymbols(project);
+    const aData = assistSeeds(actionRaw, symbols, ctx);
+    const rawPlain = actionRaw.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, '');
+    const astNums = [];
+    collectAstNumbers(candidateAst.body, astNums);
+    for (const num of aData.numbers) {
+      if (num.unit) {
+        if (!astNums.some(x => x.value === num.value && sameAssistUnit(num.unit, x.unit))) return false;
+      } else if (!astNums.some(x => x.value === num.value)) {
+        return false;
+      }
+    }
+    if (aData.numbers.some(n => !!n.unit) && !aData.numbers.some(n => !n.unit)) {
+      const writtenUnits = aData.numbers.map(n => n.unit).filter((u) => !!u);
+      if (astNums.some(x => x.unit && !writtenUnits.some(w => sameAssistUnit(w, x.unit)))) return false;
+    }
+    const nodes = assistNodes(candidateAst.body);
+    for (const n of nodes) {
+      if (['Say', 'Ask', 'Broadcast', 'BroadcastAndWait'].includes(n.kind)) {
+        if (!ASSIST_SAY_WORDS.test(rawPlain)) return false;
+        const textExpr = (n.value || n.question || n.message);
+        if (textExpr?.kind === 'StringLiteral' && typeof textExpr.value === 'string' && !actionRaw.includes(textExpr.value)) return false;
+      }
+      if (n.kind === 'LooksCommand' && n.op === 'SET_SELF_TEXT') {
+        const arg0 = n.args?.[0];
+        if (arg0?.kind === 'StringLiteral' && typeof arg0.value === 'string' && !actionRaw.includes(arg0.value)) return false;
+      }
+      if (n.kind === 'LooksCommand' && ['SET_TARGET_TEXT', 'SET_INPUT'].includes(String(n.op))) {
+        const arg0 = n.args?.[0];
+        const arg1 = n.args?.[1];
+        if (arg0?.kind === 'StringLiteral' && typeof arg0.value === 'string' && !actionRaw.includes(arg0.value)) return false;
+        if (arg1?.kind === 'StringLiteral' && typeof arg1.value === 'string' && !actionRaw.includes(arg1.value)) return false;
+      }
+      if ((n.kind === 'MotionCommand' && ['GOTO_PART', 'POINT_TO'].includes(String(n.op))) || (n.kind === 'CloneCommand' && n.op === 'CREATE_TARGET')) {
+        const arg0 = n.args?.[0];
+        if (arg0?.kind === 'StringLiteral' && typeof arg0.value === 'string') {
+          if (!textMentionsTarget(actionRaw, arg0.value)) return false;
+          if (n.kind === 'MotionCommand') {
+            const causativeRe = new RegExp('「?' + assistEscapeRegex(arg0.value) + '」?を(?:動か|うごか|すす|進|回|まわ|ジャンプ|とば|飛ば|歩か|あるか|走ら|はしら)');
+            if (causativeRe.test(actionRaw)) return false;
+            if (n.op === 'GOTO_PART' && !/(?:ところ|ばしょ|場所|位置|いち|行く|いく|行っ|いっ|移動|いどう|とぶ|飛ぶ|ワープ|わーぷ|追いかけ|おいかけ|近寄|ちかよ)/.test(rawPlain)) return false;
+            if (n.op === 'POINT_TO' && !/(?:向く|むく|向い|むい|向ける|むける|方向|ほうこう|見る|みる|方へ|ほうへ|方を|ほうを)/.test(rawPlain)) return false;
+          }
+        }
+      }
+      if ((n.kind === 'LooksCommand' && ['SET_COSTUME', 'SET_BACKDROP'].includes(String(n.op))) || (n.kind === 'SoundCommand' && ['SAMPLE', 'SAMPLE_WAIT'].includes(String(n.op)))) {
+        const arg0 = n.args?.[0];
+        if (arg0?.kind === 'StringLiteral' && typeof arg0.value === 'string' && !actionRaw.includes(arg0.value)) return false;
+      }
+      if (n.kind === 'SensorRead' && ['TOUCHING', 'DISTANCE_TO', 'KEY_DOWN'].includes(String(n.sensor))) {
+        const arg = n.arg;
+        if (arg?.kind === 'StringLiteral' && typeof arg.value === 'string') {
+          const okKey = n.sensor === 'KEY_DOWN' && textMentionsKey(actionRaw, arg.value);
+          if (!okKey && !textMentionsTarget(actionRaw, arg.value)) return false;
+        }
+      }
+      if (['Assignment', 'NumericUpdate', 'ListAppend', 'ListInsert', 'ListReplace', 'ListDelete', 'ListClear'].includes(n.kind)) {
+        if (n.target?.name && !actionRaw.includes(n.target.name)) return false;
+      }
+      if (['VariableRead', 'ListRead'].includes(n.kind)) {
+        if (n.name && !actionRaw.includes(n.name)) return false;
+      }
+      if (n.kind === 'WaitTime' && !/(?:待|ま[つちって]|休|やす[むみめ]|待機|たいき|停止|ていし|ウェイト|うえいと|じっと|寝|ね[るて]|眠|ねむ[るっ]|経つ|たつ|時間|じかん|止ま|とま)/.test(rawPlain)) return false;
+      if (n.kind === 'LooksCommand' && n.op === 'SET_SCALE' && !/(?:大き|おおき|小さ|ちいさ|サイズ|さいず|縮|ちぢ|広|ひろ|膨ら|ふくら|でか|巨大|きょだい|ビッグ|びっぐ|ミニ|みに|半分|はんぶん|倍|ばい|拡大|縮小|かくだい|しゅくしょう|もと|元)/.test(rawPlain)) return false;
+      if (n.kind === 'LooksCommand' && ['FORWARD_LAYERS', 'BACKWARD_LAYERS'].includes(String(n.op)) && !/(?:重なり|かさなり|手前|てまえ|奥|おく|前|まえ|後ろ|うしろ|上|うえ|下|した|層|そう|レイヤー|れいやー|一番|いちばん|最前面|最背面)/.test(rawPlain)) return false;
+      if (n.kind === 'CloneCommand' && !/(?:コピー|こぴー|クローン|くろーん|複製|ふくせい|分身|ぶんしん)/.test(rawPlain)) return false;
+      if (n.kind === 'MotionCommand' && !/(?:進|すす|動|うご|行|い[くっき]|移動|いどう|走|はし|歩[くきい]|ある[くきい]|右|左|上|下|前|後|うしろ|みぎ|ひだり|うえ|した|まえ|向|む[くけい]|回|まわ|ところ|ばしょ|場所|位置|ジャンプ|じゃんぷ|跳|と[ぶん]|はね|戻|もど|方|よこ|たて|横|縦|座標|飛|ワープ|わーぷ)/.test(rawPlain)) return false;
+      if (n.kind === 'SoundCommand') {
+        const hasNamedSound = aData.names.some(nm => nm.kind === 'sound' && actionRaw.includes(nm.name));
+        if (['TONE', 'TONE_WAIT'].includes(String(n.op))) {
+          if (!hasNamedSound && !/(?:音|おと|鳴|なら|曲|メロディ|歌|うた|ド|レ|ミ|ファ|ソ|ラ|シ|ピアノ|びーぷ|ビープ|出|だ[すし]|再生|さいせい|ひく|弾く)/.test(rawPlain)) return false;
+        } else if (n.op === 'SET_VOLUME') {
+          if (!/(?:音|おと|音量|声|こえ|ボリューム|ぼりゅーむ|ミュート|みゅーと|消音|しょうおん|静か|しずか|うるさ)/.test(rawPlain)) return false;
+        } else if (['PITCH_UP', 'PITCH_DOWN'].includes(String(n.op))) {
+          if (!/(?:音|おと|音程|おんてい|高|たか|低|ひく|ピッチ|ぴっち|半音|はんおん)/.test(rawPlain)) return false;
+        } else if (!ASSIST_FAMILY_WORDS.SoundCommand.test(rawPlain) && !hasNamedSound) {
+          return false;
+        }
+      }
+      if (n.kind === 'PenCommand' && ['UP', 'DOWN', 'SET_SIZE'].includes(String(n.op)) && !ASSIST_FAMILY_WORDS.PenCommand.test(rawPlain)) return false;
+    }
+    const want = assistMeaningFrames(aData, project, ctx, actionRaw);
+    if (want) {
+      const matched = assistMeaningMatch(want, assistAstFrames(candidateAst, project, ctx));
+      if (!matched || matched.missing > 0) return false;
+    }
+    if (!assistKeepsWritten(project, actionRaw, candidateText, candidateAst, ctx)) return false;
+    return true;
+  }
+
+  function assistValidateConditionClause(rawCond, conditionNode) {
+    if (!conditionNode || typeof conditionNode !== 'object') return false;
+    const condTree = JSON.stringify(conditionNode, (k, v) => k === 'sourceSpan' ? undefined : v);
+    if (hasNegatedCondition(rawCond) && !/"op":"(?:NOT|NEQ)"/.test(condTree)) return false;
+    const condNumbers = assistSeeds(rawCond, null, {}).numbers;
+    const condAstNums = [];
+    collectAstNumbers(conditionNode, condAstNums);
+    const strictCondUnits = new Set(['歩', '秒', '度', '％', 'Hz', '番目']);
+    for (const num of condNumbers) {
+      if (num.unit && strictCondUnits.has(num.unit)) {
+        if (!condAstNums.some(x => x.value === num.value && x.unit === num.unit)) return false;
+      }
+    }
+    for (const n of assistNodes(conditionNode)) {
+      if (['VariableRead', 'ListRead'].includes(n.kind) && n.name && !rawCond.includes(n.name)) return false;
+      if (n.kind === 'SensorRead' && ['TOUCHING', 'DISTANCE_TO', 'KEY_DOWN'].includes(String(n.sensor))) {
+        const arg = n.arg;
+        if (arg?.kind === 'StringLiteral' && typeof arg.value === 'string') {
+          const okKey = n.sensor === 'KEY_DOWN' && textMentionsKey(rawCond, arg.value);
+          if (!okKey && !textMentionsTarget(rawCond, arg.value)) return false;
+        }
+      }
+    }
+    return true;
+  }
 
   // ────────────────────────────────────────────────────────────────────────
   // 09 — Code assist stages 1-3: structural decomposition, search, transforms
@@ -35423,12 +35898,13 @@ SOFTWARE.
     } catch { return null; }
   }
 
-  function assistSearch(project, basis, range, ctx, data, state) {
+  function assistSearch(project, basis, range, ctx, data, state, allowSoft = true) {
     const all = hintCandidates(project, ctx.targetId, { ...ctx, source: basis, start: range.lineStart + range.indent, end: range.lineEnd });
     const candidates = all.filter(h => h.mode === 'statement' && h.enabled);
     if (range.indent === 0 && (/、$/.test(range.text) || /(?:たら|とき|ごと|たび)、?$/.test(range.text))) candidates.push(...assistHeadings(project, ctx, data));
     const ranked = [];
     const fallbacks = [];
+    const softEligible = new Map();
     const matchedCache = new Map();
     const match = (words, seed) => {
       const key = words + '\0' + seed;
@@ -35506,6 +35982,7 @@ SOFTWARE.
       if (h.binding && ['scalar', 'list'].includes(h.binding.kind) && !dataKind && /^.+?を(?:\d+|[一二三四五六七八九十]|マイナス)/.test(data.text) && ((h.binding.kind === 'list' ? project.projectData?.lists : project.projectData?.variables) || []).length !== 1) continue;
       if (dataKind && /^LooksCommand:SET_SCALE$/.test(id) && mainIntent?.schemaId !== 'LooksCommand:SET_SCALE') continue;
       if (id === 'UserActionCall' && !data.names.some(n => n.kind === 'action')) continue;
+      if (!softEligible.has(h.id)) softEligible.set(h.id, { h, id, order });
       const own = [...(terms.text || []), ...(terms.synonyms || []), ...(terms.verbForms || []), ...(terms.nounForms || [])];
       const shortWords = [...own, ...(terms.text || []).flatMap(word => word.replace(/\d+(?:\.\d+)?(?:つ|段階|秒|歩|回|番目|度|％)/g, '').split(/[をにへとでがはの、。\d]+/))];
       const keyHit = id === 'Heading:keyDown' && data.keys.some(key => match(h.text, keySurface(key)));
@@ -35585,6 +36062,49 @@ SOFTWARE.
       return t && match([...(t.text || []), ...(t.synonyms || []), ...(t.verbForms || []), ...(t.nounForms || [])].join(' '), verb);
     }));
     ranked.push(...fallbacks.filter(r => !anyVerb && r.boundKinds.some(kind => !covered.has(kind))));
+    if (allowSoft && !ranked.length && ctx.targetId !== 'stage' && !ctx.definitionKind && data.clauses.length <= 1 && !data.headerEvent && !hasNegatedClause(data.text) && (!state || state.fuzzyRemaining > 0) && softEligible.size > 0) {
+      const softIndex = buildSoftSearchIndex(candidates, candidates.map(h => {
+        const t = h.terms;
+        return {
+          id: h.id,
+          schemaId: hintSchemaId(h.id).replace(/:timed$/, ''),
+          terms: [...(t?.text || [h.text.split('\n')[0]]), ...(t?.synonyms || []), ...(t?.verbForms || []), ...(t?.nounForms || []), ...(t?.intent || []), ...(t?.acceptedReadings || [])],
+        };
+      }));
+      const facts = {
+        units: data.numbers.map(n => n.unit).filter((u) => !!u),
+        hasStrings: data.strings.length > 0,
+        nameKinds: data.names.map(n => n.kind),
+        plainText: data.text.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, ''),
+      };
+      const softHits = rankSoftSearchEntries(data.text, softIndex, facts, new Set(softEligible.keys()));
+      let addedSoft = 0;
+      for (const hit of softHits.slice(0, 6)) {
+        if (addedSoft >= 2 || (state && state.fuzzyRemaining <= 0)) break;
+        const entry = softEligible.get(hit.id);
+        if (!entry) continue;
+        const filled = assistFillHint(entry.h, data, project, fillContext, null, state);
+        if (!filled || filled.defaultNumericSlots) continue;
+        if (['IfStatement', 'RepeatWhile', 'RepeatUntil', 'WaitUntil'].includes(entry.id) && !filled.conditionFilled) continue;
+        if (state) state.fuzzyRemaining--;
+        const checked = assistCanonical(filled.text, fillContext);
+        if (!checked || !assistValidateActionClause(data.text, checked.text, checked.ast, project, fillContext)) continue;
+        ranked.push({
+          ...filled,
+          schemaId: entry.id,
+          origin: 'S3',
+          layer: 6,
+          rank: 90 + addedSoft,
+          fragment: true,
+          order: candidates.length + entry.order,
+          exact: false,
+          inText: false,
+          wordCount: 0,
+          matchLength: 0,
+        });
+        addedSoft++;
+      }
+    }
     const noImageName = !data.names.some(n => ['costume', 'backdrop'].includes(n.kind));
     for (const row of ranked) {
       row.special = 0;
@@ -35790,7 +36310,7 @@ SOFTWARE.
 
     // 7. Fall back to assistSearch for this leaf clause.
     const leafSeeds = assistSeeds(clause, ctx.symbols, ctx);
-    const searched = assistSearch(project, basis, range, ctx, leafSeeds, state)
+    const searched = assistSearch(project, basis, range, ctx, leafSeeds, state, false)
       .filter(c => c.layer < 6)
       .sort((a, b) => /^音を出/.test(clause) ? Number(b.schemaId === 'SoundCommand:SAMPLE_WAIT') - Number(a.schemaId === 'SoundCommand:SAMPLE_WAIT') || assistCompare(a, b, ctx) : assistCompare(a, b, ctx));
     const best = searched[0];
@@ -36201,7 +36721,7 @@ SOFTWARE.
         const parsed = assistCanonical(form, ctx);
         if (parsed && !parsed.ast.heading && parsed.ast.body?.[0]?.kind !== 'IfStatement') return parsed.text;
       }
-      const candidates = assistSearch(project, basis, range, ctx, assistSeeds(source, ctx.symbols, ctx), state).filter(c => c.layer < 6).sort((a, b) => assistCompare(a, b, ctx));
+      const candidates = assistSearch(project, basis, range, ctx, assistSeeds(source, ctx.symbols, ctx), state, false).filter(c => c.layer < 6).sort((a, b) => assistCompare(a, b, ctx));
       if (wait) { const sample = candidates.find(c => c.schemaId === 'SoundCommand:SAMPLE_WAIT'); if (sample) return sample.text; }
       return candidates[0]?.text;
     };
@@ -36490,7 +37010,7 @@ SOFTWARE.
         } catch {}
       }
       const seeds = assistSeeds(text, ctx.symbols, ctx);
-      const options = assistSearch(project, basis, range, ctx, seeds, state).filter(c => c.layer < 6).sort((a, b) => /^音を出/.test(text) ? Number(b.schemaId === 'SoundCommand:SAMPLE_WAIT') - Number(a.schemaId === 'SoundCommand:SAMPLE_WAIT') || assistCompare(a, b, ctx) : assistCompare(a, b, ctx)).slice(0, 3).map(c => ({ text: c.text, schemaId: c.schemaId, defaultNumericSlots: c.defaultNumericSlots }));
+      const options = assistSearch(project, basis, range, ctx, seeds, state, false).filter(c => c.layer < 6).sort((a, b) => /^音を出/.test(text) ? Number(b.schemaId === 'SoundCommand:SAMPLE_WAIT') - Number(a.schemaId === 'SoundCommand:SAMPLE_WAIT') || assistCompare(a, b, ctx) : assistCompare(a, b, ctx)).slice(0, 3).map(c => ({ text: c.text, schemaId: c.schemaId, defaultNumericSlots: c.defaultNumericSlots }));
       return { options, readable: false };
     });
     const unreadable = parts.filter(p => !p.readable);
@@ -36515,7 +37035,7 @@ SOFTWARE.
       }
     }
     if (conditional) {
-      for (const candidate of assistSearch(project, basis, range, ctx, data, state)) {
+      for (const candidate of assistSearch(project, basis, range, ctx, data, state, false)) {
         if (searchReading(candidate.text).startsWith(searchReading(clauses[0] + '、'))) sources.push({ text: candidate.text, schemaId: candidate.schemaId });
       }
     }
@@ -36619,6 +37139,129 @@ SOFTWARE.
     return [...out];
   }
 
+  // Fill an expression-mode hint for palette search and contextual suggestions without touching assistFillHint.
+  function assistFillExpressionHint(hint, data, project, ctx) {
+    if (hint.mode !== 'expression') return null;
+    let expr;
+    try {
+      expr = parseExpression(hint.text, ctx.symbols, ctx);
+    } catch {
+      try {
+        expr = parseCondition(hint.text, ctx.symbols, ctx, 'plain');
+      } catch { return null; }
+    }
+    let filled = 0;
+    const node = expr;
+    if (node.kind === 'SensorRead' && node.sensor === 'TOUCHING') {
+      const owner = project.components.find(c => c.id === ctx.targetId)?.name;
+      const part = data.names.find(n => n.kind === 'part' && n.name !== owner)?.name;
+      if (part) { node.arg = { kind: 'StringLiteral', value: part }; filled++; }
+    } else if (node.kind === 'SensorRead' && node.sensor === 'KEY_DOWN' && data.keys.length) {
+      node.arg = { kind: 'StringLiteral', value: data.keys[0] };
+      filled++;
+    } else if (node.kind === 'CompareExpression') {
+      const varName = data.names.find(n => ['variable', 'argument', 'local'].includes(n.kind))?.name;
+      if (varName) {
+        try { node.left = parseExpression(nameSource(varName), ctx.symbols, ctx); filled++; } catch {}
+      }
+      if (data.numbers.length) {
+        const val = data.numbers[0].value;
+        node.right = val < 0 ? { kind: 'UnaryExpression', op: 'NEG', value: { kind: 'NumberLiteral', value: -val } } : { kind: 'NumberLiteral', value: val };
+        filled++;
+      } else if (data.strings.length) {
+        node.right = { kind: 'StringLiteral', value: data.strings[0] };
+        filled++;
+      }
+    }
+    try {
+      return { text: formatExpression(expr), filled };
+    } catch { return null; }
+  }
+
+  // Rescue single-line count-repeat and conditional compounds when all earlier assist stages produced no candidates.
+  function assistCompoundRescue(
+    rawText,
+    data,
+    project,
+    basis,
+    range,
+    ctx,
+    state,
+  ) {
+    if (ctx.targetId === 'stage' || ctx.definitionKind || data.headerEvent || state.fuzzyRemaining <= 0) return [];
+    const trimmed = rawText.trim().replace(/[。]+$/, '');
+    if (!trimmed || /以上と|以下と|で、または/.test(trimmed)) return [];
+    const norm = assistNumberText(trimmed);
+    const out = [];
+    const seen = new Set();
+    const push = (text, schemaId) => {
+      const key = text.replace(/[\s。]/g, '');
+      if (seen.has(key) || out.length >= 2) return;
+      seen.add(key);
+      out.push({ text, schemaId });
+    };
+    const resolveBody = actionRaw => {
+      const clause = actionRaw.trim().replace(/[。、]+$/, '');
+      if (!clause || hasNegatedClause(clause)) return null;
+      const acceptableBody = text => {
+        const canon = assistCanonical(text, ctx);
+        if (!canon || canon.ast.heading || canon.ast.body?.length !== 1 || canon.ast.body[0].kind === 'IfStatement') return null;
+        if (!assistValidateActionClause(clause, canon.text, canon.ast, project, ctx)) return null;
+        const isBreak = canon.ast.body[0].kind === 'Break';
+        if (!isBreak && assistAstHasSemanticErrors(canon.ast, project, ctx, true)) return null;
+        return canon.text;
+      };
+      for (const form of assistClauseForms(clause).slice(0, 1)) {
+        if (state.fuzzyRemaining <= 2) break;
+        state.fuzzyRemaining--;
+        const okBody = acceptableBody(form);
+        if (okBody) return okBody;
+      }
+      if (state.fuzzyRemaining <= 0) return null;
+      const bodySeeds = assistSeeds(clause, ctx.symbols, ctx);
+      if (bodySeeds.clauses.length > 1) return null;
+      const hits = assistSearch(project, basis, range, ctx, bodySeeds, state).sort((a, b) => assistCompare(a, b, ctx));
+      for (const hit of hits) {
+        if (hit.defaultNumericSlots) continue;
+        const okBody = acceptableBody(hit.text);
+        if (okBody) return okBody;
+      }
+      return null;
+    };
+    const mRep = /^(\d+)(?:回|かい)(?!め|目|番|ばん)、?\s*(.+)$/.exec(norm);
+    if (mRep && Number(mRep[1]) >= 1 && !/^(?:くり返|繰返|くりかえ)/.test(mRep[2].trim())) {
+      const body = resolveBody(mRep[2]);
+      if (body) push(mRep[1] + '回くり返す。\n' + assistIndentBlock(body), 'RepeatCount');
+    }
+    const mIf = /^もし、?(.+?(?:なら|れば|たら|だら|とき(?:は)?))、?\s*(.+)$/.exec(norm);
+    if (mIf && out.length < 2 && state.fuzzyRemaining > 0) {
+      const rawCond = mIf[1].trim().replace(/[、。]+$/, '');
+      const lattice = assistNormalizeLattice(rawCond, ctx.symbols, ctx);
+      const condProbes = new Set();
+      for (const v of lattice) {
+        const c = v.text.replace(/いじょう/g, '以上').replace(/いか/g, '以下').replace(/おおきければ/g, '大きければ').replace(/ちいさければ/g, '小さければ');
+        condProbes.add(c);
+        condProbes.add(c.replace(/(?:ふれ|さわ|あた|ぶつか)たら$/, () => 'ふれて' + 'いれば').replace(/おさ?れたら$/, () => 'おされて' + 'いれば').replace(/(?:だったら|とき(?:は)?)$/, 'なら'));
+      }
+      let canonicalCond = null;
+      for (const probe of [...condProbes].slice(0, 3)) {
+        if (state.fuzzyRemaining <= 1) break;
+        state.fuzzyRemaining--;
+        const canon = assistCanonical('もし' + probe + '、\n  何もしない。', ctx);
+        const ifStmt = canon?.ast.body?.[0];
+        if (canon && ifStmt && assistValidateConditionClause(rawCond, ifStmt.condition) && !assistAstHasSemanticErrors(canon.ast, project, ctx, true)) {
+          canonicalCond = canon.text.split('\n')[0].replace(/^もし/, '').replace(/、$/, '');
+          break;
+        }
+      }
+      if (canonicalCond) {
+        const body = resolveBody(mIf[2]);
+        if (body) push('もし' + canonicalCond + '、\n' + assistIndentBlock(body), 'IfStatement');
+      }
+    }
+    return out;
+  }
+
   // ────────────────────────────────────────────────────────────────────────
   // 09 — Editor search hints and code assist orchestration
   // ────────────────────────────────────────────────────────────────────────
@@ -36691,6 +37334,11 @@ SOFTWARE.
       return (q === 2 ? 60 : 0) + (BASIC_BLOCK_SCHEMA_IDS.has(schema.id) ? 0 : 30) + (q ? 10 : 0) + wordStart(schema);
     };
     out.splice(0, out.length, ...out.map((schema, i) => ({ schema, i, r: rank(schema) })).sort((a, b) => a.r - b.r || a.i - b.i).map(x => x.schema));
+    const compounds = searchCompoundCandidates(project, context, query, hints, schemas);
+    if (compounds.length) {
+      const afterIntent = intent ? out.findIndex(s => s.id !== intent.schemaId) : 0;
+      out.splice(afterIntent < 0 ? out.length : afterIntent, 0, ...compounds);
+    }
     const key = searchKey(query);
     if (key) {
       const keyed = ['WaitUntil', 'RepeatUntil', 'SensorRead:KEY_DOWN'].map(id => keyedSearchCandidate(id, key, project)).filter(Boolean);
@@ -36698,7 +37346,327 @@ SOFTWARE.
     }
     const rule = BLOCK_SCHEMA_BY_ID.get('ContinuousRule');
     if (rule && matchesSearch(blockPaletteSearchText(rule), query)) out.splice(holdFirst(rule.id, query) ? 0 : out.length, 0, rule);
+    if (!out.length && !hasNegatedClause(query)) {
+      const symbols = buildSymbols(project);
+      const data = assistSeeds(query, symbols, context);
+      const facts = {
+        units: data.numbers.map(n => n.unit).filter((u) => !!u),
+        hasStrings: data.strings.length > 0,
+        nameKinds: data.names.map(n => n.kind),
+        plainText: data.text.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, ''),
+      };
+      const isBasicOrEntry = !!context.level && context.level !== 'advanced';
+      const allowedIds = new Set(schemas.filter(s => !isBasicOrEntry || (!ADVANCED_ONLY_SCHEMA_IDS.has(s.id) && s.id !== 'QuantityLiteral')).map(s => s.id));
+      const softHits = rankSoftSearchEntries(query, buildBlockSchemaSoftIndex(), facts, allowedIds).slice(0, 4);
+      const fillCtx = { ...context, symbols };
+      for (const hit of softHits) {
+        const schema = BLOCK_SCHEMA_BY_ID.get(hit.schemaId);
+        if (!schema) continue;
+        let candidateNode;
+        const hint = hints.find(h => h.enabled && hintSchemaId(h.id).replace(/:timed$/, '') === schema.id);
+        if (hint) {
+          try {
+            if (hint.mode === 'statement') {
+              const filled = assistFillHint(hint, data, project, fillCtx, null);
+              const canon = filled && filled.filled > 0 && !filled.defaultNumericSlots ? assistCanonical(filled.text, fillCtx) : null;
+              if (canon && assistValidateActionClause(query, canon.text, canon.ast, project, fillCtx) && !assistAstHasSemanticErrors(canon.ast, project, fillCtx, true)) {
+                const node = nodeForSearchHint({ mode: 'statement', text: canon.text }, project, context, null);
+                if (!isBasicOrEntry || !blockTreeHasAdvancedOnly(node)) {
+                  blockDecode(node, { allowHoles: true });
+                  candidateNode = node;
+                }
+              }
+            } else if (hint.mode === 'expression') {
+              const filled = assistFillExpressionHint(hint, data, project, fillCtx);
+              if (filled && filled.filled > 0) {
+                const expr = parseExpression(filled.text, symbols, context);
+                const node = blockEncode(expr, { idPrefix: 'search-soft' }).tree;
+                if (!isBasicOrEntry || !blockTreeHasAdvancedOnly(node)) {
+                  blockDecode(node, { allowHoles: true });
+                  candidateNode = node;
+                }
+              }
+            }
+          } catch {}
+        }
+        out.push(candidateNode ? { ...schema, candidateNode, candidateKey: 'soft:' + schema.id } : schema);
+      }
+    }
     return out;
+  }
+
+  function blockTreeHasAdvancedOnly(node) {
+    if (!node) return false;
+    if (ADVANCED_ONLY_SCHEMA_IDS.has(node.schemaId)) return true;
+    for (const val of Object.values(node.inputs || {})) {
+      const list = Array.isArray(val) ? val : [val];
+      if (list.some(item => blockTreeHasAdvancedOnly(item))) return true;
+    }
+    for (const list of Object.values(node.bodies || {})) {
+      if (list.some(item => blockTreeHasAdvancedOnly(item))) return true;
+    }
+    return false;
+  }
+
+  function blockTreeHasHole(node) {
+    if (!node) return false;
+    if (BLOCK_SCHEMA_BY_ID.get(node.schemaId)?.kind === 'Hole') return true;
+    for (const val of Object.values(node.inputs || {})) {
+      const list = Array.isArray(val) ? val : [val];
+      if (list.some(item => blockTreeHasHole(item))) return true;
+    }
+    for (const list of Object.values(node.bodies || {})) {
+      if (list.some(item => blockTreeHasHole(item))) return true;
+    }
+    return false;
+  }
+
+  function searchCompoundCandidates(
+    project,
+    context,
+    query,
+    hints,
+    schemas,
+  ) {
+    const trimmed = query.trim().replace(/[。]+$/, '');
+    if (!trimmed || /以上と|以下と|で、または/.test(trimmed)) return [];
+    const norm = assistNumberText(trimmed);
+    const mIf = /^(?:もし、?)?(.+?(?:なら|れば|たら|だら|とき(?:は)?))、?\s*(.+)$/.exec(norm);
+    const mRep = /^(\d+)(?:回|かい)(?!め|目|番|ばん)(?:くり返して|繰り返して|くりかえして)?、?\s*(.+)$/.exec(norm);
+    const hasIf = !!mIf && !/(?:まで|あいだ|間)$/.test(mIf[1].trim()) && mIf[2].trim().length >= 2;
+    const hasRep = !!mRep && Number(mRep[1]) >= 1 && mRep[2].trim().length >= 2 && !/^(?:くり返|繰返|くりかえ)/.test(mRep[2].trim());
+    if (!hasIf && !hasRep) return [];
+    const symbols = buildSymbols(project);
+    const ctx = { ...context, symbols };
+    const isBasicOrEntry = !!context.level && context.level !== 'advanced';
+    const stmtHints = hints.filter(h => h.mode === 'statement' && h.enabled);
+    const enabledStmtSchemas = new Set(stmtHints.map(h => hintSchemaId(h.id).replace(/:timed$/, '')));
+    const resolveActions = (actionRaw, inLoop) => {
+      const clean = actionRaw.trim().replace(/[。、]+$/, '');
+      if (!clean || hasNegatedClause(clean)) return [];
+      const aData = assistSeeds(clean, symbols, ctx);
+      const aIntent = searchIntent(clean, context);
+      const out = [];
+      const pushValid = text => {
+        if (!text || text.includes('\n')) return;
+        const canon = assistCanonical(text, ctx);
+        const stmt = canon?.ast.body?.[0];
+        if (!canon || canon.ast.heading || !stmt || canon.ast.body.length !== 1) return;
+        const stmtId = syntaxSchema(stmt)?.id || stmt.kind;
+        if (!enabledStmtSchemas.has(stmtId) && !(inLoop && stmtId === 'Break')) return;
+        if (!assistValidateActionClause(clean, canon.text, canon.ast, project, ctx)) return;
+        if (!out.includes(canon.text)) out.push(canon.text);
+      };
+      const matchedHints = [];
+      if (aIntent) {
+        for (const h of stmtHints) if (hintSchemaId(h.id).replace(/:timed$/, '') === aIntent.schemaId) matchedHints.push(h);
+      }
+      if (!matchedHints.length) {
+        for (const h of stmtHints) {
+          const hay = h.text + ' ' + (h.searchTerms || []).join(' ') + ' ' + assistHintSearchSynonyms(h.id).join(' ');
+          if (matchesSearch(hay, clean)) matchedHints.push(h);
+        }
+      }
+      if (!matchedHints.length && stmtHints.length) {
+        const idx = buildSoftSearchIndex(stmtHints, stmtHints.map(h => ({
+          id: h.id,
+          schemaId: hintSchemaId(h.id).replace(/:timed$/, ''),
+          terms: [...(h.terms?.text || [h.text.split('\n')[0]]), ...(h.terms?.synonyms || []), ...(h.terms?.verbForms || []), ...(h.terms?.nounForms || [])],
+        })));
+        const facts = {
+          units: aData.numbers.map(n => n.unit).filter((u) => !!u),
+          hasStrings: aData.strings.length > 0,
+          nameKinds: aData.names.map(n => n.kind),
+          plainText: aData.text.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, ''),
+        };
+        for (const hit of rankSoftSearchEntries(clean, idx, facts).slice(0, 2)) {
+          const found = stmtHints.find(h => h.id === hit.id);
+          if (found) matchedHints.push(found);
+        }
+      }
+      for (const h of matchedHints.slice(0, 2)) {
+        const filled = assistFillHint(h, aData, project, ctx, aIntent && hintSchemaId(h.id).replace(/:timed$/, '') === aIntent.schemaId ? aIntent : null);
+        if (filled && !filled.defaultNumericSlots) pushValid(filled.text);
+      }
+      pushValid(clean);
+      return out.slice(0, 2);
+    };
+    const allStatementsAllowed = (list, inLoop) => {
+      for (const stmt of list || []) {
+        const id = syntaxSchema(stmt)?.id || stmt.kind;
+        if (!enabledStmtSchemas.has(id) && !(inLoop && id === 'Break')) return false;
+        const bodyNode = stmt;
+        const childInLoop = inLoop || ['RepeatCount', 'RepeatWhile', 'RepeatUntil', 'Forever', 'ForEach'].includes(stmt.kind);
+        if (bodyNode.body && !allStatementsAllowed(bodyNode.body, childInLoop)) return false;
+        if (bodyNode.thenBody && !allStatementsAllowed(bodyNode.thenBody, childInLoop)) return false;
+        if (bodyNode.elseBody && !allStatementsAllowed(bodyNode.elseBody, childInLoop)) return false;
+      }
+      return true;
+    };
+    let parsesLeft = 4;
+    const made = [];
+    const seenText = new Set();
+    const tryAssemble = (source, rawCond, inLoop) => {
+      if (parsesLeft <= 0 || made.length >= 2) return;
+      parsesLeft--;
+      try {
+        const parsed = parseSyntax(source, ctx);
+        if (!parsed.ast || parsed.syntaxDiagnostics.length || parsed.ast.body.length !== 1) return;
+        if (JSON.stringify(parsed.ast).includes('"kind":"Hole"')) return;
+        validateSyntaxAst(parsed.ast, 'script');
+        if (rawCond !== null) {
+          const top = parsed.ast.body[0];
+          if (!assistValidateConditionClause(rawCond, top.condition)) return;
+        }
+        if (!allStatementsAllowed(parsed.ast.body, inLoop)) return;
+        if (assistAstHasSemanticErrors(parsed.ast, project, ctx, true)) return;
+        const tree = blockEncode(parsed.ast.body[0], { idPrefix: 'search-compound-' + made.length }).tree;
+        if (blockTreeHasHole(tree)) return;
+        if (isBasicOrEntry && blockTreeHasAdvancedOnly(tree)) return;
+        const schema = BLOCK_SCHEMA_BY_ID.get(tree.schemaId);
+        if (!schema || !schemas.includes(schema)) return;
+        const canonicalText = formatScript(parsed.ast, { symbols }).trim();
+        if (!canonicalText || seenText.has(canonicalText)) return;
+        seenText.add(canonicalText);
+        made.push({
+          ...schema,
+          candidateNode: tree,
+          searchLabel: canonicalText.replace(/\n\s*/g, ' '),
+          searchCaption: true,
+          candidateKey: 'compound:' + schema.id + ':' + canonicalText,
+        });
+      } catch {}
+    };
+    if (hasIf) {
+      const rawCond = mIf[1].trim().replace(/[、。]+$/, '');
+      const conds = new Set();
+      for (const v of assistNormalizeLattice(rawCond, symbols, ctx)) {
+        const base = v.text.replace(/いじょう/g, '以上').replace(/いか/g, '以下').replace(/おおきければ/g, '大きければ').replace(/ちいさければ/g, '小さければ');
+        const normalized = base
+          .replace(/(?:ふれ|さわ|あた|ぶつか)たら$/, () => 'ふれて' + 'いれば')
+          .replace(/おさ?れたら$/, () => 'おされて' + 'いれば')
+          .replace(/(?:だったら|とき(?:は)?)$/, 'なら');
+        conds.add(normalized);
+        conds.add(base);
+      }
+      const actions = resolveActions(mIf[2], false);
+      for (const cond of conds) {
+        for (const act of actions) {
+          if (parsesLeft <= 0 || made.length >= 2) break;
+          tryAssemble('もし' + cond + '、\n  ' + act, rawCond, false);
+        }
+        if (made.length >= 2 || parsesLeft <= 0) break;
+      }
+    }
+    if (hasRep && made.length < 2 && parsesLeft > 0) {
+      const actions = resolveActions(mRep[2], true);
+      for (const act of actions) {
+        if (parsesLeft <= 0 || made.length >= 2) break;
+        tryAssemble(mRep[1] + '回くり返す。\n  ' + act, null, true);
+      }
+    }
+    return made;
+  }
+
+  function blockContextRecommendations(
+    project,
+    context,
+    tree,
+    index,
+    location,
+    viewId = 'rec',
+  ) {
+    if (!tree || !location?.input) return [];
+    const parentEntry = index.get(location.parentId);
+    const parent = parentEntry?.node;
+    if (!parent) return [];
+    const parentSchema = BLOCK_SCHEMA_BY_ID.get(parent.schemaId);
+    let stmtEntry = parentEntry;
+    while (stmtEntry && !stmtEntry.body) stmtEntry = stmtEntry.parentId ? index.get(stmtEntry.parentId) : undefined;
+    let prevStmt = null;
+    if (stmtEntry?.body && stmtEntry.parentId && typeof stmtEntry.index === 'number' && stmtEntry.index > 0) {
+      const siblings = index.get(stmtEntry.parentId)?.node.bodies?.[stmtEntry.body] || [];
+      for (let i = stmtEntry.index - 1; i >= 0; i--) {
+        if (siblings[i] && siblings[i].schemaId !== 'CommentLine') { prevStmt = siblings[i]; break; }
+      }
+    }
+    const afterAsk = prevStmt?.schemaId === 'Ask';
+    const out = [];
+    const pushSchema = (id, node, key) => {
+      const schema = BLOCK_SCHEMA_BY_ID.get(id);
+      if (!schema || out.some(item => item.id === id && (item.candidateKey || '') === (key || ''))) return;
+      out.push(node ? { ...schema, candidateNode: node, ...(key ? { candidateKey: key } : {}) } : schema);
+    };
+    const isCondition = location.input === 'condition' ||
+      parentSchema?.kind === 'LogicalExpression' ||
+      parent.schemaId === 'UnaryExpression:NOT';
+    if (isCondition) {
+      const canTouch = !!context.targetId && context.targetId !== 'stage' && context.targetType !== 'stage' && !context.definitionKind;
+      if (canTouch) {
+        const otherPart = project.components.find(c => c.id !== context.targetId && c.type === 'sprite')?.name ||
+          project.components.find(c => c.id !== context.targetId)?.name || '端';
+        const touchNode = createBlock('SensorRead:TOUCHING', { idPrefix: viewId + '-rec-touch' });
+        if (touchNode.inputs.arg) touchNode.inputs.arg.fields.value = otherPart;
+        pushSchema('SensorRead:TOUCHING', touchNode, 'context:touching:' + otherPart);
+      }
+      const owner = project.components.find(c => c.id === context.targetId);
+      const localVar = !context.definitionKind ? owner?.localData?.variables?.[0] : undefined;
+      const argName = context.definitionKind ? context.args?.[0] : undefined;
+      const projectVar = project.projectData?.variables?.[0];
+      if (afterAsk || localVar || argName || projectVar) {
+        const cmp = createBlock('CompareExpression:EQ', { idPrefix: viewId + '-rec-eq' });
+        if (afterAsk) {
+          cmp.inputs.left = createBlock('SensorRead:答え', { idPrefix: viewId + '-rec-ans' });
+          cmp.inputs.right = createBlock('StringLiteral', { idPrefix: viewId + '-rec-ans-val' });
+        } else if (localVar) {
+          const vr = createBlock('VariableRead', { idPrefix: viewId + '-rec-var' });
+          vr.fields.name = localVar.name;
+          vr.fields.qualifier = project.projectData?.variables?.some(v => v.name === localVar.name) ? 'self' : null;
+          cmp.inputs.left = vr;
+        } else if (argName) {
+          const vr = createBlock('VariableRead', { idPrefix: viewId + '-rec-var' });
+          vr.fields.name = argName;
+          vr.fields.qualifier = null;
+          cmp.inputs.left = vr;
+        } else if (projectVar) {
+          const vr = createBlock('VariableRead', { idPrefix: viewId + '-rec-var' });
+          vr.fields.name = projectVar.name;
+          vr.fields.qualifier = null;
+          cmp.inputs.left = vr;
+        }
+        pushSchema('CompareExpression:EQ', cmp, 'context:eq');
+      } else {
+        pushSchema('CompareExpression:EQ');
+      }
+      pushSchema('SensorRead:KEY_DOWN');
+      pushSchema('SensorRead:マウスが押されている');
+      if (!canTouch) pushSchema('CompareExpression:GT');
+      return out.slice(0, 4);
+    }
+    const rawInput = parent.inputs[location.input];
+    const slotChild = Array.isArray(rawInput)
+      ? (typeof location.index === 'number' ? rawInput[location.index] : undefined)
+      : rawInput;
+    const isTextSlot = (parent.schemaId === 'Say' && location.input === 'value') ||
+      (parent.schemaId === 'Ask' && location.input === 'question') ||
+      (['Broadcast', 'BroadcastAndWait'].includes(parent.schemaId) && location.input === 'message') ||
+      (parent.schemaId === 'LooksCommand:SET_SELF_TEXT' && location.input === 'args' && location.index === 0) ||
+      (['LooksCommand:SET_TARGET_TEXT', 'LooksCommand:SET_INPUT'].includes(parent.schemaId) && location.input === 'args' && location.index === 1) ||
+      (slotChild?.schemaId === 'StringLiteral' && !['SensorRead:TOUCHING', 'SensorRead:KEY_DOWN', 'MotionCommand:GOTO_PART', 'MotionCommand:POINT_TO', 'SoundCommand:SAMPLE', 'SoundCommand:SAMPLE_WAIT', 'LooksCommand:SET_COSTUME', 'LooksCommand:SET_BACKDROP', 'LooksCommand:SET_COLOR', 'PenCommand:SET_COLOR'].includes(parent.schemaId));
+    if (isTextSlot) {
+      if (afterAsk) pushSchema('SensorRead:答え');
+      pushSchema('VariableRead');
+      if (!afterAsk) pushSchema('SensorRead:答え');
+      pushSchema('BuiltinCall:つなぐ');
+      pushSchema('StringLiteral');
+      return out.slice(0, 4);
+    }
+    pushSchema('VariableRead');
+    pushSchema('BinaryExpression:ADD');
+    pushSchema('BuiltinCall:乱数');
+    if (afterAsk) pushSchema('SensorRead:答え');
+    else pushSchema('BinaryExpression:SUB');
+    return out.slice(0, 4);
   }
 
   function assistListedSplits(listed, project, ctx) {
@@ -36919,25 +37887,25 @@ SOFTWARE.
     let unread = null;
     let nearest = null;
     const conditionWritten = /^もし/.test(data.text) || assistConditionEnds(range.text, project).length > 0;
-    for (const p of pool) {
-      if (p.layer === 6 && hasHigher) continue;
+    const evaluatePoolEntry = (p, skipLayer6Guard = false) => {
+      if (!skipLayer6Guard && p.layer === 6 && hasHigher) return true;
       const key = p.text.replace(/[\s。]/g, '');
-      if (key === range.text.replace(/[\s。]/g, '') || seen.has(key)) continue;
+      if (key === range.text.replace(/[\s。]/g, '') || seen.has(key)) return true;
       const canonical = assistCanonical(p.text, ctx, previous);
-      if (!canonical) continue;
+      if (!canonical) return true;
       const expandedSpan = p.start !== range.start || p.end !== range.end;
-      const effectiveWant = expandedSpan ? null : want;
+      const effectiveWant = expandedSpan || skipLayer6Guard ? null : want;
       const frames = assistAstFrames(canonical.ast, project, ctx);
       const meaning = assistMeaningMatch(effectiveWant, frames);
-      if (!meaning) continue;
-      if (conditionWritten && !assistKeepsCondition(canonical.ast, range.text, assistConditionEnds(p.text, project).length > 0, project, ctx)) continue;
-      if (assistListAllSaid(data) && canonical.ast.body?.[0]?.kind !== 'ForEach') continue;
-      if (!effectiveWant && !ASSIST_SAY_WORDS.test(range.text) && frames?.some(f => f.said.some(v => v !== '' && !basis.includes(v)))) continue;
-      if (meaning.nameOnly && unread !== null && meaning.actions !== unread) continue;
-      if (!effectiveWant && !assistFamiliesWritten(canonical.ast, data, new Set([...Object.keys(ASSIST_FAMILY_WORDS).filter(k => k !== 'SoundCommand'), ...familyNamed ? [] : ASSIST_DATA_KINDS]))) continue;
-      if (!effectiveWant && !ASSIST_FAMILY_WORDS.PenCommand.test(data.text.replace(/「[^「」]*」|『[^『』]*』/g, '')) && assistKindsOps(canonical.ast).some(k => ['PenCommand:UP', 'PenCommand:DOWN', 'PenCommand:SET_SIZE'].includes(k))) continue;
-      if (!effectiveWant && !/タイマー|たいまー|秒|びょう|時間|じかん/.test(data.text.replace(/「[^「」]*」|『[^『』]*』/g, '')) && assistKindsOps(canonical.ast).some(k => k.startsWith('TimerReset'))) continue;
-      if (effectiveWant && (nearest ? !assistFamiliesWritten(canonical.ast, data, nearest) : effectiveWant.some(f => f.objects?.length) && !assistFamiliesWritten(canonical.ast, data, new Set(), true))) continue;
+      if (!meaning) return true;
+      if (conditionWritten && !assistKeepsCondition(canonical.ast, range.text, assistConditionEnds(p.text, project).length > 0, project, ctx)) return true;
+      if (assistListAllSaid(data) && canonical.ast.body?.[0]?.kind !== 'ForEach') return true;
+      if (!effectiveWant && !ASSIST_SAY_WORDS.test(range.text) && frames?.some(f => f.said.some(v => v !== '' && !basis.includes(v)))) return true;
+      if (meaning.nameOnly && unread !== null && meaning.actions !== unread) return true;
+      if (!effectiveWant && !assistFamiliesWritten(canonical.ast, data, new Set([...Object.keys(ASSIST_FAMILY_WORDS).filter(k => k !== 'SoundCommand'), ...familyNamed ? [] : ASSIST_DATA_KINDS]))) return true;
+      if (!effectiveWant && !ASSIST_FAMILY_WORDS.PenCommand.test(data.text.replace(/「[^「」]*」|『[^『』]*』/g, '')) && assistKindsOps(canonical.ast).some(k => ['PenCommand:UP', 'PenCommand:DOWN', 'PenCommand:SET_SIZE'].includes(k))) return true;
+      if (!effectiveWant && !/タイマー|たいまー|秒|びょう|時間|じかん/.test(data.text.replace(/「[^「」]*」|『[^『』]*』/g, '')) && assistKindsOps(canonical.ast).some(k => k.startsWith('TimerReset'))) return true;
+      if (effectiveWant && (nearest ? !assistFamiliesWritten(canonical.ast, data, nearest) : effectiveWant.some(f => f.objects?.length) && !assistFamiliesWritten(canonical.ast, data, new Set(), true))) return true;
       const allowed = p.allowedSchemas || new Set(contextHints.filter(h => h.mode === 'statement' && h.enabled).map(h => hintSchemaId(h.id)));
       const localNames = new Set([...(ctx.args || []), ...(ctx.localNames || [])]);
       const knownFor = actor => new Set([...(project.projectData?.variables || []), ...(project.projectData?.lists || []), ...(project.components.find(c => c.id === actor)?.localData?.variables || []), ...(project.components.find(c => c.id === actor)?.localData?.lists || [])].map(n => n.name));
@@ -36965,7 +37933,7 @@ SOFTWARE.
           const owner = ref?.kind === 'named' ? project.components.find(c => c.name === ref.name) : project.components.find(c => c.id === ctx.targetId);
           if (!owner || !EVENT_BY_TYPE[owner.type]?.includes(node.heading.event)) forbidden = true;
         }
-        if (['VariableRead', 'ListRead'].includes(node.kind) && !knownNames.has(node.name) && !localNames.has(node.name)) forbidden = true;
+        if (['VariableRead', 'ListRead'].includes(node.kind) && (node.name || !skipLayer6Guard) && !knownNames.has(node.name) && !localNames.has(node.name)) forbidden = true;
         if (['Assignment', 'NumericUpdate', 'ListAppend', 'ListInsert', 'ListReplace', 'ListDelete', 'ListClear'].includes(node.kind) && node.target?.name && !knownNames.has(node.target.name) && !localNames.has(node.target.name)) forbidden = true;
         if (node.kind === 'UserActionCall' && !project.actions.some(a => a.name === node.name)) forbidden = true;
         if (node.kind === 'UserFunctionCall' && !project.functions.some(a => a.name === node.name)) forbidden = true;
@@ -36978,20 +37946,20 @@ SOFTWARE.
       };
       visit(canonical.ast);
       if (p.schemaId?.startsWith('Heading:')) forbidden = forbidden || !!ctx.definitionKind || ctx.targetId === 'stage';
-      if (forbidden) continue;
+      if (forbidden) return true;
       const start = p.start ?? range.start;
       const pEnd = p.end ?? range.end;
       const written = (p.text.endsWith('。') && basis[pEnd] === '。' ? p.text.slice(0, -1) : p.text).replace(/\n/g, () => '\n' + ' '.repeat(range.indent));
       const keptNext = assistNextSubject(basis, start, pEnd, written, range.indent, ctx, project, topic);
       const end = keptNext ? (basis + '\n').indexOf('\n', keptNext.at) : pEnd;
       const shown = keptNext && assistCanonical((written + keptNext.between + basis.slice(keptNext.at, end)).replace(new RegExp('\\n[ \\t]{0,' + range.indent + '}', 'g'), '\n'), ctx, previous);
-      if (keptNext && !shown) continue;
+      if (keptNext && !shown) return true;
       const text = shown ? shown.text : p.text;
       const source = shown ? text.replace(/\n/g, () => '\n' + ' '.repeat(range.indent)) : written;
       const replacement = basis.slice(0, start) + source + basis.slice(end);
       let valid = false;
       const following = basis.slice(end).split('\n').slice(1).find(line => line.trim() && line.match(/^\s*/)[0].length <= range.indent);
-      if (following && /^そうでなければ、/.test(following.trim()) && canonical.ast.body?.[0]?.kind !== 'IfStatement') continue;
+      if (following && /^そうでなければ、/.test(following.trim()) && canonical.ast.body?.[0]?.kind !== 'IfStatement') return true;
       try {
         const parsed = parseSyntax(replacement, ctx);
         const next = parsed.syntaxDiagnostics[0];
@@ -37010,7 +37978,16 @@ SOFTWARE.
         (meaning.missing ? partial : out).push(cand);
       }
       const taken = out.length + partial.length;
-      if (taken >= ASSIST_MAX || !hasHigher && taken >= 2 || now() - started > ASSIST_BUDGET_MS) break;
+      return !(taken >= ASSIST_MAX || (!skipLayer6Guard && !hasHigher && taken >= 2) || (!skipLayer6Guard && now() - started > ASSIST_BUDGET_MS));
+    };
+    for (const p of pool) {
+      if (!evaluatePoolEntry(p)) break;
+    }
+    if (!out.length && !partial.length && ctx.targetId !== 'stage' && !ctx.definitionKind && !data.headerEvent && state.fuzzyRemaining > 0) {
+      for (const rescued of assistCompoundRescue(range.text, data, project, basis, range, ctx, state)) {
+        const schemaId = rescued.schemaId || 'IfStatement';
+        if (!evaluatePoolEntry({ text: rescued.text, schemaId, label: BLOCK_SCHEMA_BY_ID.get(schemaId)?.label || rescued.text, origin: 'S2', layer: 2, rank: 0, filled: 0, order: pool.length, start: range.start, end: range.end }, true)) break;
+      }
     }
     if (!want) return out;
     const shownList = (out.length ? [...out.filter(c => !c.meaning || c.meaning.explicit), ...out.filter(c => c.meaning && !c.meaning.explicit)] : partial.sort((a, b) => a.meaning.missing - b.meaning.missing)).slice(0, hasHigher ? ASSIST_MAX : 2);
@@ -39087,7 +40064,7 @@ SOFTWARE.
     }
     // (a rule is put only in a body's tree; a place is there when the block can go in it)
     function paletteAdd(schema) {
-      const location = viewVars.destination || viewCalls.defaultDestination();
+      let location = viewVars.destination || viewCalls.defaultDestination();
       if (schema.category === 'rule') {
         const a = viewCalls.ruleAvailability();
         if (!a.enabled) { viewCalls.announce(a.reason, true); return; }
@@ -39097,10 +40074,76 @@ SOFTWARE.
         return;
       }
       if (schema.category === 'expression' && !location?.input) {
-        viewCalls.announce(
-          'あいている ところへ おしたまま 運んでね。あいている ところの「計算を入れる」からも 入れられるよ',
-        );
-        return;
+        let resolved = null;
+        if (viewVars.destination === null) {
+          const selectedInfo = viewVars.selected ? viewVars.index.get(viewVars.selected) : null;
+          if (selectedInfo?.node) {
+            if (selectedInfo.node.schemaId === 'Hole:expression' && selectedInfo.input) {
+              resolved = viewCalls.listLocation(selectedInfo);
+            } else {
+              const holes = [];
+              for (const [key, val] of Object.entries(selectedInfo.node.inputs || {})) {
+                const items = Array.isArray(val) ? val : [val];
+                items.forEach((child, i) => {
+                  if (!child) return;
+                  const isHole = child.schemaId === 'Hole:expression' ||
+                    (child.schemaId === 'QuantityLiteral' && child.inputs.value?.schemaId === 'Hole:expression');
+                  if (isHole) holes.push({ parentId: selectedInfo.node.id, input: key, ...(Array.isArray(val) ? { index: i } : {}) });
+                });
+              }
+              if (holes.length === 1) resolved = holes[0];
+            }
+          }
+          if (!resolved) {
+            const isLiteralField = el =>
+              !!el && (el.matches('input[data-blockui-field="value"],textarea[data-blockui-field="value"],select[data-blockui-field="value"]') || el.hasAttribute('data-signed-parent-id')) &&
+              !!el.closest('.blockui-field') && !el.closest('dialog') && !el.closest('.blockui-palette');
+            const literalInput = isLiteralField(viewVars.pending?.input) ? viewVars.pending.input
+              : isLiteralField(viewVars.doc.activeElement) ? viewVars.doc.activeElement
+              : isLiteralField(viewVars.pointerFocusPrevious) ? viewVars.pointerFocusPrevious : null;
+            if (literalInput) {
+              if (viewVars.pending?.composing || literalInput.dataset.composing === 'true') {
+                viewCalls.announce('日本語の へんかんを おわらせてから えらんでね', true);
+                return;
+              }
+              const targetId = literalInput.dataset.signedParentId || literalInput.dataset.blockId;
+              const slotEl = literalInput.closest('.blockui-input-slot[data-blockui-drop]');
+              const slotLoc = slotEl ? viewCalls.locationFromElement(slotEl) : null;
+              if (viewVars.pending) {
+                const ready = flush({ focus: false });
+                if (!ready.ok) return;
+              }
+              const targetInfo = targetId ? viewVars.index.get(targetId) : null;
+              const targetLoc = targetInfo?.input ? viewCalls.listLocation(targetInfo) : slotLoc;
+              if (targetLoc?.input) resolved = targetLoc;
+            } else if (selectedInfo?.input) {
+              const selectedKind = viewCalls.schemaOf(selectedInfo.node)?.kind;
+              const isSelectedLiteral = (!!selectedKind && viewVars.LITERAL_KINDS.has(selectedKind)) ||
+                (selectedInfo.node.schemaId === 'UnaryExpression:NEG' && selectedInfo.node.inputs.value?.schemaId === 'NumberLiteral');
+              if (isSelectedLiteral) {
+                if (viewVars.pending?.composing) {
+                  viewCalls.announce('日本語の へんかんを おわらせてから えらんでね', true);
+                  return;
+                }
+                if (viewVars.pending) {
+                  const ready = flush({ focus: false });
+                  if (!ready.ok) return;
+                }
+                const freshInfo = viewVars.index.get(selectedInfo.node.id);
+                const targetLoc = freshInfo?.input ? viewCalls.listLocation(freshInfo) : null;
+                if (targetLoc?.input) resolved = targetLoc;
+              }
+            }
+          }
+        }
+        if (resolved?.input && viewCalls.availability(schema.id, resolved, schema.candidateNode).enabled) {
+          location = resolved;
+        } else {
+          viewCalls.announce(
+            'あいている ところへ おしたまま 運んでね。あいている ところの「計算を入れる」からも 入れられるよ',
+          );
+          return;
+        }
       }
       const a = viewCalls.availability(schema.id, location, schema.candidateNode);
       if (!a.enabled) {
@@ -39186,7 +40229,7 @@ SOFTWARE.
       // The view's context gives the signal names through a call; the hints are given the names themselves.
       const hints = !query ? [] : location?.body ? editorInsertionHints(viewCalls.session(), location, {project:projectState,context:viewCalls.context()})
         : hintCandidates(projectState, viewCalls.context().targetId, {source:viewCalls.session()?.sourceText || '', ...viewCalls.context(), signalNames:viewCalls.context().signalNames?.()});
-      const searched = (query ? blockSearchCandidates(projectState, viewCalls.context(), query, hints) : all)
+      const searched = (query ? blockSearchCandidates(projectState, { ...viewCalls.context(), level: document.body.dataset.uiLevel }, query, hints) : all)
         // 自分で作ったブロック: a call names a てじゅん or 答えを もとめる of the work, never one that does not exist; 「返す」
         // is a block of 答えを もとめる only (F2-06).
         .filter(s => !(['UserActionCall', 'UserFunctionCall'].includes(s.kind) && !s.candidateNode)
@@ -39212,7 +40255,7 @@ SOFTWARE.
             : blockPaletteGroup(s) === viewVars.category)) &&
           (entry || viewVars.paletteMode === 'all' || s.category === viewVars.paletteMode) &&
           (!entry || s.id !== 'Say' || s.candidateKey === 'timed-speech') &&
-          (unitChoice || s.id !== 'QuantityLiteral') && (unitChoice || !ADVANCED_ONLY_SCHEMA_IDS.has(s.id)),
+          (unitChoice || s.id !== 'QuantityLiteral') && (unitChoice || !ADVANCED_ONLY_SCHEMA_IDS.has(s.id)) && (unitChoice || !blockTreeHasAdvancedOnly(s.candidateNode)),
       );
       // はじめて too lists only what can go in here, so its blocks fit one page; one plain line says why some are gone (F2-12).
       const listed = candidates.length;
@@ -39224,6 +40267,18 @@ SOFTWARE.
         candidates.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
       }
       const lesson=viewVars.options.lessonCandidate?.();
+      let recommended = false;
+      if (!query && !entry && viewVars.category === 'basic' && !!location?.input && !viewVars.options.tutorialActive?.() && !lesson && candidates.length === 0) {
+        const recs = blockContextRecommendations(projectState, viewCalls.context(), viewVars.tree, viewVars.index, location, viewVars.viewId)
+          .filter((s) => (viewVars.paletteMode === 'all' || s.category === viewVars.paletteMode)
+            && (unitChoice || s.id !== 'QuantityLiteral') && (unitChoice || !ADVANCED_ONLY_SCHEMA_IDS.has(s.id))
+            && viewCalls.paletteAvailability(s, location).enabled)
+          .slice(0, 4);
+        if (recs.length) {
+          candidates = recs;
+          recommended = true;
+        }
+      }
       if(lesson){
         // (a lesson's block has its schema)
         const candidate={...BLOCK_SCHEMA_BY_ID.get(lesson.node.schemaId),candidateNode:lesson.node,candidateKey:'lesson-'+lesson.key,lessonKey:lesson.key,searchLabel:lesson.label};
@@ -39312,7 +40367,7 @@ SOFTWARE.
               : 'この ばしょで 使える ブロックが ないよ。なかまを かえてね。「ブロックの しゅるい」の「使えないブロックも見せる」で、使えない わけも 見られるよ。',
           ),
         );
-      if(!viewVars.options.tutorialActive?.()&&viewVars.category&&!query&&!candidates.length)viewVars.paletteList.append(viewCalls.button('すべての なかまで さがす','search-all',()=>{viewVars.category='';viewVars.categoryExplicit=false;renderPalette();viewVars.search.focus();}));
+      if(!viewVars.options.tutorialActive?.()&&viewVars.category&&!query&&(!candidates.length||recommended))viewVars.paletteList.append(viewCalls.button('すべての なかまで さがす','search-all',()=>{viewVars.category='';viewVars.categoryExplicit=false;renderPalette();viewVars.search.focus();}));
       viewVars.paletteList.scrollTop = scroll;
       if (kept && !viewVars.isLocked() && (!viewVars.doc.activeElement || viewVars.doc.activeElement === viewVars.doc.body))
         ([...viewVars.palette.querySelectorAll(viewVars.PALETTE_KEYS)].find(n => viewCalls.paletteKey(n) === kept) ||
