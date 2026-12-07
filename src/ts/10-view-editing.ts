@@ -2,7 +2,7 @@ import { EDGE_TARGETS, EVENT_LABELS, MEIJIN_EVENTS, eventText, extensionEventCho
 import { keyName } from './04-syntax-sentences.ts';
 import { BLOCK_SCHEMAS, BLOCK_SCHEMA_BY_ID, createBlock, decimalSource } from './05-command-presentation.ts';
 import { ADVANCED_ONLY_SCHEMA_IDS, BASIC_BLOCK_SCHEMA_IDS, ENTRY_BLOCK_SCHEMA_IDS, ENTRY_PALETTE_ORDER, applyCreationDefaults, blockCreationDefaults, blockPaletteGroup, blockZoomCore, blockZoomScroll, editorInsertionHints, normalizeSearchText } from './09-editor-sessions.ts';
-import { blockSearchCandidates } from './09-editor-search.ts';
+import { blockContextRecommendations, blockSearchCandidates, blockTreeHasAdvancedOnly } from './09-editor-search.ts';
 import type { ActorChoice, BlockElement, BlockHandle, BodyPlace, DisabledWrites, DragState, FieldInput, HeadingChoice, InputPlace, StructuredInput, StructuredValue, OperationAnswer, ScreenPoint, ViewPlace, ViewBaseCalls, ViewEditingCalls, ViewOperation, ViewPoint, ViewRedraw, ViewVars } from '../types/block-view.d.ts';
 import type { BlockSchema, BlockTree, InsertLocation, SchemaItem } from '../types/blocks.d.ts';
 import type { SearchCandidate } from '../types/editor.d.ts';
@@ -406,7 +406,7 @@ export function createViewEditing(viewVars: ViewVars, viewCalls: ViewBaseCalls, 
   }
   // (a rule is put only in a body's tree; a place is there when the block can go in it)
   function paletteAdd(schema: SearchCandidate) {
-    const location = viewVars.destination || viewCalls.defaultDestination();
+    let location = viewVars.destination || viewCalls.defaultDestination();
     if (schema.category === 'rule') {
       const a = viewCalls.ruleAvailability();
       if (!a.enabled) { viewCalls.announce(a.reason, true); return; }
@@ -416,10 +416,76 @@ export function createViewEditing(viewVars: ViewVars, viewCalls: ViewBaseCalls, 
       return;
     }
     if (schema.category === 'expression' && !location?.input) {
-      viewCalls.announce(
-        'あいている ところへ おしたまま 運んでね。あいている ところの「計算を入れる」からも 入れられるよ',
-      );
-      return;
+      let resolved: InsertLocation | null = null;
+      if (viewVars.destination === null) {
+        const selectedInfo = viewVars.selected ? viewVars.index.get(viewVars.selected) : null;
+        if (selectedInfo?.node) {
+          if (selectedInfo.node.schemaId === 'Hole:expression' && selectedInfo.input) {
+            resolved = viewCalls.listLocation(selectedInfo);
+          } else {
+            const holes: InsertLocation[] = [];
+            for (const [key, val] of Object.entries(selectedInfo.node.inputs || {})) {
+              const items = Array.isArray(val) ? val : [val];
+              items.forEach((child, i) => {
+                if (!child) return;
+                const isHole = child.schemaId === 'Hole:expression' ||
+                  (child.schemaId === 'QuantityLiteral' && child.inputs.value?.schemaId === 'Hole:expression');
+                if (isHole) holes.push({ parentId: selectedInfo.node.id, input: key, ...(Array.isArray(val) ? { index: i } : {}) });
+              });
+            }
+            if (holes.length === 1) resolved = holes[0];
+          }
+        }
+        if (!resolved) {
+          const isLiteralField = (el: Element | null | undefined): el is HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement =>
+            !!el && (el.matches('input[data-blockui-field="value"],textarea[data-blockui-field="value"],select[data-blockui-field="value"]') || el.hasAttribute('data-signed-parent-id')) &&
+            !!el.closest('.blockui-field') && !el.closest('dialog') && !el.closest('.blockui-palette');
+          const literalInput = isLiteralField(viewVars.pending?.input) ? viewVars.pending!.input
+            : isLiteralField(viewVars.doc.activeElement) ? viewVars.doc.activeElement
+            : isLiteralField(viewVars.pointerFocusPrevious) ? viewVars.pointerFocusPrevious : null;
+          if (literalInput) {
+            if (viewVars.pending?.composing || literalInput.dataset.composing === 'true') {
+              viewCalls.announce('日本語の へんかんを おわらせてから えらんでね', true);
+              return;
+            }
+            const targetId = literalInput.dataset.signedParentId || literalInput.dataset.blockId;
+            const slotEl = literalInput.closest<HTMLElement>('.blockui-input-slot[data-blockui-drop]');
+            const slotLoc = slotEl ? viewCalls.locationFromElement(slotEl) : null;
+            if (viewVars.pending) {
+              const ready = flush({ focus: false });
+              if (!ready.ok) return;
+            }
+            const targetInfo = targetId ? viewVars.index.get(targetId) : null;
+            const targetLoc = targetInfo?.input ? viewCalls.listLocation(targetInfo) : slotLoc;
+            if (targetLoc?.input) resolved = targetLoc;
+          } else if (selectedInfo?.input) {
+            const selectedKind = viewCalls.schemaOf(selectedInfo.node)?.kind;
+            const isSelectedLiteral = (!!selectedKind && viewVars.LITERAL_KINDS.has(selectedKind)) ||
+              (selectedInfo.node.schemaId === 'UnaryExpression:NEG' && selectedInfo.node.inputs.value?.schemaId === 'NumberLiteral');
+            if (isSelectedLiteral) {
+              if (viewVars.pending?.composing) {
+                viewCalls.announce('日本語の へんかんを おわらせてから えらんでね', true);
+                return;
+              }
+              if (viewVars.pending) {
+                const ready = flush({ focus: false });
+                if (!ready.ok) return;
+              }
+              const freshInfo = viewVars.index.get(selectedInfo.node.id);
+              const targetLoc = freshInfo?.input ? viewCalls.listLocation(freshInfo) : null;
+              if (targetLoc?.input) resolved = targetLoc;
+            }
+          }
+        }
+      }
+      if (resolved?.input && viewCalls.availability(schema.id, resolved, schema.candidateNode).enabled) {
+        location = resolved;
+      } else {
+        viewCalls.announce(
+          'あいている ところへ おしたまま 運んでね。あいている ところの「計算を入れる」からも 入れられるよ',
+        );
+        return;
+      }
     }
     const a = viewCalls.availability(schema.id, location, schema.candidateNode);
     if (!a.enabled) {
@@ -505,7 +571,7 @@ export function createViewEditing(viewVars: ViewVars, viewCalls: ViewBaseCalls, 
     // The view's context gives the signal names through a call; the hints are given the names themselves.
     const hints = !query ? [] : location?.body ? editorInsertionHints(viewCalls.session()!, location, {project:projectState,context:viewCalls.context()})
       : hintCandidates(projectState!, viewCalls.context().targetId, {source:viewCalls.session()?.sourceText || '', ...viewCalls.context(), signalNames:viewCalls.context().signalNames?.()});
-    const searched = (query ? blockSearchCandidates(projectState!, viewCalls.context(), query, hints) : all)
+    const searched = (query ? blockSearchCandidates(projectState!, { ...viewCalls.context(), level: document.body.dataset.uiLevel }, query, hints) : all)
       // 自分で作ったブロック: a call names a てじゅん or 答えを もとめる of the work, never one that does not exist; 「返す」
       // is a block of 答えを もとめる only (F2-06).
       .filter(s => !(['UserActionCall', 'UserFunctionCall'].includes(s.kind) && !s.candidateNode)
@@ -531,7 +597,7 @@ export function createViewEditing(viewVars: ViewVars, viewCalls: ViewBaseCalls, 
           : blockPaletteGroup(s) === viewVars.category)) &&
         (entry || viewVars.paletteMode === 'all' || s.category === viewVars.paletteMode) &&
         (!entry || s.id !== 'Say' || s.candidateKey === 'timed-speech') &&
-        (unitChoice || s.id !== 'QuantityLiteral') && (unitChoice || !ADVANCED_ONLY_SCHEMA_IDS.has(s.id)),
+        (unitChoice || s.id !== 'QuantityLiteral') && (unitChoice || !ADVANCED_ONLY_SCHEMA_IDS.has(s.id)) && (unitChoice || !blockTreeHasAdvancedOnly(s.candidateNode)),
     );
     // はじめて too lists only what can go in here, so its blocks fit one page; one plain line says why some are gone (F2-12).
     const listed = candidates.length;
@@ -543,6 +609,18 @@ export function createViewEditing(viewVars: ViewVars, viewCalls: ViewBaseCalls, 
       candidates.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
     }
     const lesson=viewVars.options.lessonCandidate?.();
+    let recommended = false;
+    if (!query && !entry && viewVars.category === 'basic' && !!location?.input && !viewVars.options.tutorialActive?.() && !lesson && candidates.length === 0) {
+      const recs = blockContextRecommendations(projectState!, viewCalls.context(), viewVars.tree, viewVars.index, location, viewVars.viewId)
+        .filter((s) => (viewVars.paletteMode === 'all' || s.category === viewVars.paletteMode)
+          && (unitChoice || s.id !== 'QuantityLiteral') && (unitChoice || !ADVANCED_ONLY_SCHEMA_IDS.has(s.id))
+          && viewCalls.paletteAvailability(s, location).enabled)
+        .slice(0, 4);
+      if (recs.length) {
+        candidates = recs;
+        recommended = true;
+      }
+    }
     if(lesson){
       // (a lesson's block has its schema)
       const candidate={...BLOCK_SCHEMA_BY_ID.get(lesson.node.schemaId)!,candidateNode:lesson.node,candidateKey:'lesson-'+lesson.key,lessonKey:lesson.key,searchLabel:lesson.label};
@@ -631,7 +709,7 @@ export function createViewEditing(viewVars: ViewVars, viewCalls: ViewBaseCalls, 
             : 'この ばしょで 使える ブロックが ないよ。なかまを かえてね。「ブロックの しゅるい」の「使えないブロックも見せる」で、使えない わけも 見られるよ。',
         ),
       );
-    if(!viewVars.options.tutorialActive?.()&&viewVars.category&&!query&&!candidates.length)viewVars.paletteList.append(viewCalls.button('すべての なかまで さがす','search-all',()=>{viewVars.category='';viewVars.categoryExplicit=false;renderPalette();viewVars.search.focus();}));
+    if(!viewVars.options.tutorialActive?.()&&viewVars.category&&!query&&(!candidates.length||recommended))viewVars.paletteList.append(viewCalls.button('すべての なかまで さがす','search-all',()=>{viewVars.category='';viewVars.categoryExplicit=false;renderPalette();viewVars.search.focus();}));
     viewVars.paletteList.scrollTop = scroll;
     if (kept && !viewVars.isLocked() && (!viewVars.doc.activeElement || viewVars.doc.activeElement === viewVars.doc.body))
       ([...viewVars.palette.querySelectorAll<HTMLElement>(viewVars.PALETTE_KEYS)].find(n => viewCalls.paletteKey(n) === kept) ||

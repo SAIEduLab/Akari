@@ -135,6 +135,43 @@ export type AssistWorkCheckCache = Map<string, AssistWorkCheckBaseline>;
 // Deterministic budget and template AST cache shared across one assistCandidates pass.
 export interface AssistRunState {
   parsesRemaining: number;
+  fuzzyRemaining: number;
   templateCache: Map<string, AssistCanonical | null>;
   workCheckCache: AssistWorkCheckCache;
+}
+
+// Precomputed 2-gram index entry for soft lexical scoring over block/hint terms.
+export interface SoftSearchEntry {
+  id: string;
+  schemaId: string;
+  termBigrams: Set<string>[];
+  docBigrams: Map<string, number>;
+  docLen: number;
+}
+
+// Cached 2-gram index with document frequencies for BM25 tie-breaking.
+export interface SoftSearchIndex {
+  entries: SoftSearchEntry[];
+  df: Map<string, number>;
+  avgdl: number;
+  docCount: number;
+}
+
+// Structural and slot facts extracted from a query for soft candidate filtering.
+export interface SoftSlotFacts {
+  units: readonly string[];
+  hasStrings: boolean;
+  nameKinds: readonly AssistNameKind[];
+  plainText: string;
+}
+
+// Soft lexical and slot-fit score for a candidate entry.
+export interface SoftScoreResult {
+  id: string;
+  schemaId: string;
+  dice: number;
+  shared: number;
+  bm25: number;
+  slotFit: number;
+  order: number;
 }

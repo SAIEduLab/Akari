@@ -1,18 +1,18 @@
 import { EVENT_BY_TYPE, cpLen, hintCandidates, resolveColor } from './02-language-contracts.ts';
 import { buildSymbols } from './03-default-assets.ts';
-import { SENTENCE_FORMS, parseSyntax, sentenceFormFor } from './04-syntax-expressions.ts';
+import { SENTENCE_FORMS, parseExpression, parseSyntax, sentenceFormFor } from './04-syntax-expressions.ts';
 import { inTurnAction, inTurnLabel, sentenceActorSource } from './04-syntax-sentences.ts';
-import { BLOCK_SCHEMAS, BLOCK_SCHEMA_BY_ID, blockDecode, createBlock, syntaxSchema } from './05-command-presentation.ts';
+import { BLOCK_SCHEMAS, BLOCK_SCHEMA_BY_ID, blockDecode, blockEncode, createBlock, syntaxSchema, validateSyntaxAst } from './05-command-presentation.ts';
 import { formatScript } from './06-source-formatting.ts';
 import { collectSignalNames } from './07-semantic-analysis-core.ts';
 import { compileProject } from './07-semantic-analysis.ts';
-import { BASIC_BLOCK_SCHEMA_IDS, searchReading } from './09-editor-sessions.ts';
-import { BLOCK_SEARCH_SYNONYMS, configureSearchNode, hintSchemaId, holdFirst, keyedSearchCandidate, matchesSearch, nodeForSearchHint, searchIntent, searchKey, searchQueryVariants } from './09-editor-search-core.ts';
-import { ASSIST_BUDGET_MS, ASSIST_DATA_KINDS, ASSIST_FULL_PARSE_CHARS, ASSIST_MAX, ASSIST_MAX_LINE_CHARS, assistCanonical, assistCreateRunState, assistDiagnosticEligible, assistEscapeRegex, assistKinds, assistKindsOps, assistSeeds, assistSourceRange, assistVerificationContext } from './09-assist-normalize.ts';
-import { ASSIST_FAMILY_WORDS, ASSIST_SAY_WORDS, assistAstFrames, assistConditionEnds, assistDoneUntil, assistFamiliesWritten, assistKeepsCondition, assistKeepsWritten, assistListAllSaid, assistMeaningCompletions, assistMeaningFrames, assistMeaningMatch, assistNextSubject, assistWorkCheck } from './09-assist-verify.ts';
-import { assistCompare, assistCompose, assistHintSearchSynonyms, assistSearch, assistSignalTransforms, assistSkeletonSources, assistStructuredTransforms, assistTransforms } from './09-assist-decompose.ts';
-import type { AssistCandidate, AssistContext, AssistExtra, AssistListed, AssistMeaning, AssistNode, AssistPoolEntry, AssistRunState } from '../types/assist.d.ts';
-import type { BlockSchema } from '../types/blocks.d.ts';
+import { ADVANCED_ONLY_SCHEMA_IDS, BASIC_BLOCK_SCHEMA_IDS, searchReading } from './09-editor-sessions.ts';
+import { BLOCK_SEARCH_SYNONYMS, buildBlockSchemaSoftIndex, buildSoftSearchIndex, configureSearchNode, hasNegatedClause, hintSchemaId, holdFirst, keyedSearchCandidate, matchesSearch, nodeForSearchHint, rankSoftSearchEntries, searchIntent, searchKey, searchQueryVariants } from './09-editor-search-core.ts';
+import { ASSIST_BUDGET_MS, ASSIST_DATA_KINDS, ASSIST_FULL_PARSE_CHARS, ASSIST_MAX, ASSIST_MAX_LINE_CHARS, assistCanonical, assistCreateRunState, assistDiagnosticEligible, assistEscapeRegex, assistKinds, assistKindsOps, assistNormalizeLattice, assistNumberText, assistSeeds, assistSourceRange, assistVerificationContext } from './09-assist-normalize.ts';
+import { ASSIST_FAMILY_WORDS, ASSIST_SAY_WORDS, assistAstFrames, assistAstHasSemanticErrors, assistConditionEnds, assistDoneUntil, assistFamiliesWritten, assistKeepsCondition, assistKeepsWritten, assistListAllSaid, assistMeaningCompletions, assistMeaningFrames, assistMeaningMatch, assistNextSubject, assistValidateActionClause, assistValidateConditionClause, assistWorkCheck } from './09-assist-verify.ts';
+import { assistCompare, assistCompose, assistCompoundRescue, assistFillExpressionHint, assistFillHint, assistHintSearchSynonyms, assistSearch, assistSignalTransforms, assistSkeletonSources, assistStructuredTransforms, assistTransforms } from './09-assist-decompose.ts';
+import type { AssistCandidate, AssistContext, AssistExtra, AssistHint, AssistListed, AssistMeaning, AssistNode, AssistPoolEntry, AssistRunState, SoftSlotFacts } from '../types/assist.d.ts';
+import type { BlockIndexEntry, BlockSchema, BlockTree, InsertLocation } from '../types/blocks.d.ts';
 import type { Diagnostic } from '../types/compiled.d.ts';
 import type { Proposal } from '../types/runtime.d.ts';
 import type { Hint, SearchCandidate } from '../types/editor.d.ts';
@@ -40,7 +40,7 @@ export function searchHintCandidates(candidates: Hint[], query: string, project?
   }).sort((a, b) => Number(!!b.binding) - Number(!!a.binding) || holdFirst(b.id, query) - holdFirst(a.id, query));
 }
 
-export function blockSearchCandidates(project: Project, context: ParseContext, query: string, hints: Hint[]): SearchCandidate[] {
+export function blockSearchCandidates(project: Project, context: ParseContext & { level?: string }, query: string, hints: Hint[]): SearchCandidate[] {
   const schemas = BLOCK_SCHEMAS.filter(s => !s.draftOnly && ['statement', 'expression'].includes(s.category));
   if (!query.trim()) return schemas;
   const intent = searchIntent(query, context);
@@ -93,6 +93,11 @@ export function blockSearchCandidates(project: Project, context: ParseContext, q
     return (q === 2 ? 60 : 0) + (BASIC_BLOCK_SCHEMA_IDS.has(schema.id) ? 0 : 30) + (q ? 10 : 0) + wordStart(schema);
   };
   out.splice(0, out.length, ...out.map((schema, i) => ({ schema, i, r: rank(schema) })).sort((a, b) => a.r - b.r || a.i - b.i).map(x => x.schema));
+  const compounds = searchCompoundCandidates(project, context, query, hints, schemas);
+  if (compounds.length) {
+    const afterIntent = intent ? out.findIndex(s => s.id !== intent.schemaId) : 0;
+    out.splice(afterIntent < 0 ? out.length : afterIntent, 0, ...compounds);
+  }
   const key = searchKey(query);
   if (key) {
     const keyed = ['WaitUntil', 'RepeatUntil', 'SensorRead:KEY_DOWN'].map(id => keyedSearchCandidate(id, key, project)).filter(Boolean);
@@ -100,7 +105,327 @@ export function blockSearchCandidates(project: Project, context: ParseContext, q
   }
   const rule = BLOCK_SCHEMA_BY_ID.get('ContinuousRule');
   if (rule && matchesSearch(blockPaletteSearchText(rule), query)) out.splice(holdFirst(rule.id, query) ? 0 : out.length, 0, rule);
+  if (!out.length && !hasNegatedClause(query)) {
+    const symbols = buildSymbols(project);
+    const data = assistSeeds(query, symbols, context);
+    const facts: SoftSlotFacts = {
+      units: data.numbers.map(n => n.unit).filter((u): u is string => !!u),
+      hasStrings: data.strings.length > 0,
+      nameKinds: data.names.map(n => n.kind),
+      plainText: data.text.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, ''),
+    };
+    const isBasicOrEntry = !!context.level && context.level !== 'advanced';
+    const allowedIds = new Set(schemas.filter(s => !isBasicOrEntry || (!ADVANCED_ONLY_SCHEMA_IDS.has(s.id) && s.id !== 'QuantityLiteral')).map(s => s.id));
+    const softHits = rankSoftSearchEntries(query, buildBlockSchemaSoftIndex(), facts, allowedIds).slice(0, 4);
+    const fillCtx: AssistContext = { ...context, symbols };
+    for (const hit of softHits) {
+      const schema = BLOCK_SCHEMA_BY_ID.get(hit.schemaId);
+      if (!schema) continue;
+      let candidateNode: BlockTree | undefined;
+      const hint = hints.find(h => h.enabled && hintSchemaId(h.id).replace(/:timed$/, '') === schema.id);
+      if (hint) {
+        try {
+          if (hint.mode === 'statement') {
+            const filled = assistFillHint(hint as AssistHint, data, project, fillCtx, null);
+            const canon = filled && filled.filled > 0 && !filled.defaultNumericSlots ? assistCanonical(filled.text, fillCtx) : null;
+            if (canon && assistValidateActionClause(query, canon.text, canon.ast, project, fillCtx) && !assistAstHasSemanticErrors(canon.ast, project, fillCtx, true)) {
+              const node = nodeForSearchHint({ mode: 'statement', text: canon.text }, project, context, null);
+              if (!isBasicOrEntry || !blockTreeHasAdvancedOnly(node)) {
+                blockDecode(node, { allowHoles: true });
+                candidateNode = node;
+              }
+            }
+          } else if (hint.mode === 'expression') {
+            const filled = assistFillExpressionHint(hint as AssistHint, data, project, fillCtx);
+            if (filled && filled.filled > 0) {
+              const expr = parseExpression(filled.text, symbols, context);
+              const node = blockEncode(expr, { idPrefix: 'search-soft' }).tree;
+              if (!isBasicOrEntry || !blockTreeHasAdvancedOnly(node)) {
+                blockDecode(node, { allowHoles: true });
+                candidateNode = node;
+              }
+            }
+          }
+        } catch {}
+      }
+      out.push(candidateNode ? { ...schema, candidateNode, candidateKey: 'soft:' + schema.id } : schema);
+    }
+  }
   return out;
+}
+
+export function blockTreeHasAdvancedOnly(node: BlockTree | undefined): boolean {
+  if (!node) return false;
+  if (ADVANCED_ONLY_SCHEMA_IDS.has(node.schemaId)) return true;
+  for (const val of Object.values(node.inputs || {})) {
+    const list = Array.isArray(val) ? val : [val];
+    if (list.some(item => blockTreeHasAdvancedOnly(item as BlockTree | undefined))) return true;
+  }
+  for (const list of Object.values(node.bodies || {})) {
+    if (list.some(item => blockTreeHasAdvancedOnly(item))) return true;
+  }
+  return false;
+}
+
+function blockTreeHasHole(node: BlockTree | undefined): boolean {
+  if (!node) return false;
+  if (BLOCK_SCHEMA_BY_ID.get(node.schemaId)?.kind === 'Hole') return true;
+  for (const val of Object.values(node.inputs || {})) {
+    const list = Array.isArray(val) ? val : [val];
+    if (list.some(item => blockTreeHasHole(item as BlockTree | undefined))) return true;
+  }
+  for (const list of Object.values(node.bodies || {})) {
+    if (list.some(item => blockTreeHasHole(item))) return true;
+  }
+  return false;
+}
+
+function searchCompoundCandidates(
+  project: Project,
+  context: ParseContext & { level?: string },
+  query: string,
+  hints: Hint[],
+  schemas: readonly BlockSchema[],
+): SearchCandidate[] {
+  const trimmed = query.trim().replace(/[。]+$/, '');
+  if (!trimmed || /以上と|以下と|で、または/.test(trimmed)) return [];
+  const norm = assistNumberText(trimmed);
+  const mIf = /^(?:もし、?)?(.+?(?:なら|れば|たら|だら|とき(?:は)?))、?\s*(.+)$/.exec(norm);
+  const mRep = /^(\d+)(?:回|かい)(?!め|目|番|ばん)(?:くり返して|繰り返して|くりかえして)?、?\s*(.+)$/.exec(norm);
+  const hasIf = !!mIf && !/(?:まで|あいだ|間)$/.test(mIf[1].trim()) && mIf[2].trim().length >= 2;
+  const hasRep = !!mRep && Number(mRep[1]) >= 1 && mRep[2].trim().length >= 2 && !/^(?:くり返|繰返|くりかえ)/.test(mRep[2].trim());
+  if (!hasIf && !hasRep) return [];
+  const symbols = buildSymbols(project);
+  const ctx: AssistContext = { ...context, symbols };
+  const isBasicOrEntry = !!context.level && context.level !== 'advanced';
+  const stmtHints = hints.filter(h => h.mode === 'statement' && h.enabled) as AssistHint[];
+  const enabledStmtSchemas = new Set(stmtHints.map(h => hintSchemaId(h.id).replace(/:timed$/, '')));
+  const resolveActions = (actionRaw: string, inLoop: boolean): string[] => {
+    const clean = actionRaw.trim().replace(/[。、]+$/, '');
+    if (!clean || hasNegatedClause(clean)) return [];
+    const aData = assistSeeds(clean, symbols, ctx);
+    const aIntent = searchIntent(clean, context);
+    const out: string[] = [];
+    const pushValid = (text: string) => {
+      if (!text || text.includes('\n')) return;
+      const canon = assistCanonical(text, ctx);
+      const stmt = canon?.ast.body?.[0];
+      if (!canon || canon.ast.heading || !stmt || canon.ast.body.length !== 1) return;
+      const stmtId = syntaxSchema(stmt)?.id || stmt.kind;
+      if (!enabledStmtSchemas.has(stmtId) && !(inLoop && stmtId === 'Break')) return;
+      if (!assistValidateActionClause(clean, canon.text, canon.ast, project, ctx)) return;
+      if (!out.includes(canon.text)) out.push(canon.text);
+    };
+    const matchedHints: AssistHint[] = [];
+    if (aIntent) {
+      for (const h of stmtHints) if (hintSchemaId(h.id).replace(/:timed$/, '') === aIntent.schemaId) matchedHints.push(h);
+    }
+    if (!matchedHints.length) {
+      for (const h of stmtHints) {
+        const hay = h.text + ' ' + (h.searchTerms || []).join(' ') + ' ' + assistHintSearchSynonyms(h.id).join(' ');
+        if (matchesSearch(hay, clean)) matchedHints.push(h);
+      }
+    }
+    if (!matchedHints.length && stmtHints.length) {
+      const idx = buildSoftSearchIndex(stmtHints, stmtHints.map(h => ({
+        id: h.id,
+        schemaId: hintSchemaId(h.id).replace(/:timed$/, ''),
+        terms: [...(h.terms?.text || [h.text.split('\n')[0]]), ...(h.terms?.synonyms || []), ...(h.terms?.verbForms || []), ...(h.terms?.nounForms || [])],
+      })));
+      const facts: SoftSlotFacts = {
+        units: aData.numbers.map(n => n.unit).filter((u): u is string => !!u),
+        hasStrings: aData.strings.length > 0,
+        nameKinds: aData.names.map(n => n.kind),
+        plainText: aData.text.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, ''),
+      };
+      for (const hit of rankSoftSearchEntries(clean, idx, facts).slice(0, 2)) {
+        const found = stmtHints.find(h => h.id === hit.id);
+        if (found) matchedHints.push(found);
+      }
+    }
+    for (const h of matchedHints.slice(0, 2)) {
+      const filled = assistFillHint(h, aData, project, ctx, aIntent && hintSchemaId(h.id).replace(/:timed$/, '') === aIntent.schemaId ? aIntent : null);
+      if (filled && !filled.defaultNumericSlots) pushValid(filled.text);
+    }
+    pushValid(clean);
+    return out.slice(0, 2);
+  };
+  const allStatementsAllowed = (list: readonly Statement[] | undefined, inLoop: boolean): boolean => {
+    for (const stmt of list || []) {
+      const id = syntaxSchema(stmt)?.id || stmt.kind;
+      if (!enabledStmtSchemas.has(id) && !(inLoop && id === 'Break')) return false;
+      const bodyNode = stmt as SentenceNode;
+      const childInLoop = inLoop || ['RepeatCount', 'RepeatWhile', 'RepeatUntil', 'Forever', 'ForEach'].includes(stmt.kind);
+      if (bodyNode.body && !allStatementsAllowed(bodyNode.body as Statement[], childInLoop)) return false;
+      if (bodyNode.thenBody && !allStatementsAllowed(bodyNode.thenBody as Statement[], childInLoop)) return false;
+      if (bodyNode.elseBody && !allStatementsAllowed(bodyNode.elseBody as Statement[], childInLoop)) return false;
+    }
+    return true;
+  };
+  let parsesLeft = 4;
+  const made: SearchCandidate[] = [];
+  const seenText = new Set<string>();
+  const tryAssemble = (source: string, rawCond: string | null, inLoop: boolean) => {
+    if (parsesLeft <= 0 || made.length >= 2) return;
+    parsesLeft--;
+    try {
+      const parsed = parseSyntax(source, ctx);
+      if (!parsed.ast || parsed.syntaxDiagnostics.length || parsed.ast.body.length !== 1) return;
+      if (JSON.stringify(parsed.ast).includes('"kind":"Hole"')) return;
+      validateSyntaxAst(parsed.ast, 'script');
+      if (rawCond !== null) {
+        const top = parsed.ast.body[0] as { condition?: unknown };
+        if (!assistValidateConditionClause(rawCond, top.condition)) return;
+      }
+      if (!allStatementsAllowed(parsed.ast.body, inLoop)) return;
+      if (assistAstHasSemanticErrors(parsed.ast, project, ctx, true)) return;
+      const tree = blockEncode(parsed.ast.body[0], { idPrefix: 'search-compound-' + made.length }).tree;
+      if (blockTreeHasHole(tree)) return;
+      if (isBasicOrEntry && blockTreeHasAdvancedOnly(tree)) return;
+      const schema = BLOCK_SCHEMA_BY_ID.get(tree.schemaId);
+      if (!schema || !schemas.includes(schema)) return;
+      const canonicalText = formatScript(parsed.ast, { symbols }).trim();
+      if (!canonicalText || seenText.has(canonicalText)) return;
+      seenText.add(canonicalText);
+      made.push({
+        ...schema,
+        candidateNode: tree,
+        searchLabel: canonicalText.replace(/\n\s*/g, ' '),
+        searchCaption: true,
+        candidateKey: 'compound:' + schema.id + ':' + canonicalText,
+      });
+    } catch {}
+  };
+  if (hasIf) {
+    const rawCond = mIf![1].trim().replace(/[、。]+$/, '');
+    const conds = new Set<string>();
+    for (const v of assistNormalizeLattice(rawCond, symbols, ctx)) {
+      const base = v.text.replace(/いじょう/g, '以上').replace(/いか/g, '以下').replace(/おおきければ/g, '大きければ').replace(/ちいさければ/g, '小さければ');
+      const normalized = base
+        .replace(/(?:ふれ|さわ|あた|ぶつか)たら$/, () => 'ふれて' + 'いれば')
+        .replace(/おさ?れたら$/, () => 'おされて' + 'いれば')
+        .replace(/(?:だったら|とき(?:は)?)$/, 'なら');
+      conds.add(normalized);
+      conds.add(base);
+    }
+    const actions = resolveActions(mIf![2], false);
+    for (const cond of conds) {
+      for (const act of actions) {
+        if (parsesLeft <= 0 || made.length >= 2) break;
+        tryAssemble('もし' + cond + '、\n  ' + act, rawCond, false);
+      }
+      if (made.length >= 2 || parsesLeft <= 0) break;
+    }
+  }
+  if (hasRep && made.length < 2 && parsesLeft > 0) {
+    const actions = resolveActions(mRep![2], true);
+    for (const act of actions) {
+      if (parsesLeft <= 0 || made.length >= 2) break;
+      tryAssemble(mRep![1] + '回くり返す。\n  ' + act, null, true);
+    }
+  }
+  return made;
+}
+
+export function blockContextRecommendations(
+  project: Project,
+  context: ParseContext,
+  tree: BlockTree | null,
+  index: Map<string, BlockIndexEntry>,
+  location: InsertLocation | null | undefined,
+  viewId = 'rec',
+): SearchCandidate[] {
+  if (!tree || !location?.input) return [];
+  const parentEntry = index.get(location.parentId);
+  const parent = parentEntry?.node;
+  if (!parent) return [];
+  const parentSchema = BLOCK_SCHEMA_BY_ID.get(parent.schemaId);
+  let stmtEntry: BlockIndexEntry | undefined = parentEntry;
+  while (stmtEntry && !stmtEntry.body) stmtEntry = stmtEntry.parentId ? index.get(stmtEntry.parentId) : undefined;
+  let prevStmt: BlockTree | null = null;
+  if (stmtEntry?.body && stmtEntry.parentId && typeof stmtEntry.index === 'number' && stmtEntry.index > 0) {
+    const siblings = index.get(stmtEntry.parentId)?.node.bodies?.[stmtEntry.body] || [];
+    for (let i = stmtEntry.index - 1; i >= 0; i--) {
+      if (siblings[i] && siblings[i].schemaId !== 'CommentLine') { prevStmt = siblings[i]; break; }
+    }
+  }
+  const afterAsk = prevStmt?.schemaId === 'Ask';
+  const out: SearchCandidate[] = [];
+  const pushSchema = (id: string, node?: BlockTree, key?: string) => {
+    const schema = BLOCK_SCHEMA_BY_ID.get(id);
+    if (!schema || out.some(item => item.id === id && (item.candidateKey || '') === (key || ''))) return;
+    out.push(node ? { ...schema, candidateNode: node, ...(key ? { candidateKey: key } : {}) } : schema);
+  };
+  const isCondition = location.input === 'condition' ||
+    parentSchema?.kind === 'LogicalExpression' ||
+    parent.schemaId === 'UnaryExpression:NOT';
+  if (isCondition) {
+    const canTouch = !!context.targetId && context.targetId !== 'stage' && context.targetType !== 'stage' && !context.definitionKind;
+    if (canTouch) {
+      const otherPart = project.components.find(c => c.id !== context.targetId && c.type === 'sprite')?.name ||
+        project.components.find(c => c.id !== context.targetId)?.name || '端';
+      const touchNode = createBlock('SensorRead:TOUCHING', { idPrefix: viewId + '-rec-touch' });
+      if (touchNode.inputs.arg) (touchNode.inputs.arg as BlockTree).fields.value = otherPart;
+      pushSchema('SensorRead:TOUCHING', touchNode, 'context:touching:' + otherPart);
+    }
+    const owner = project.components.find(c => c.id === context.targetId);
+    const localVar = !context.definitionKind ? owner?.localData?.variables?.[0] : undefined;
+    const argName = context.definitionKind ? context.args?.[0] : undefined;
+    const projectVar = project.projectData?.variables?.[0];
+    if (afterAsk || localVar || argName || projectVar) {
+      const cmp = createBlock('CompareExpression:EQ', { idPrefix: viewId + '-rec-eq' });
+      if (afterAsk) {
+        cmp.inputs.left = createBlock('SensorRead:答え', { idPrefix: viewId + '-rec-ans' });
+        cmp.inputs.right = createBlock('StringLiteral', { idPrefix: viewId + '-rec-ans-val' });
+      } else if (localVar) {
+        const vr = createBlock('VariableRead', { idPrefix: viewId + '-rec-var' });
+        vr.fields.name = localVar.name;
+        vr.fields.qualifier = project.projectData?.variables?.some(v => v.name === localVar.name) ? 'self' : null;
+        cmp.inputs.left = vr;
+      } else if (argName) {
+        const vr = createBlock('VariableRead', { idPrefix: viewId + '-rec-var' });
+        vr.fields.name = argName;
+        vr.fields.qualifier = null;
+        cmp.inputs.left = vr;
+      } else if (projectVar) {
+        const vr = createBlock('VariableRead', { idPrefix: viewId + '-rec-var' });
+        vr.fields.name = projectVar.name;
+        vr.fields.qualifier = null;
+        cmp.inputs.left = vr;
+      }
+      pushSchema('CompareExpression:EQ', cmp, 'context:eq');
+    } else {
+      pushSchema('CompareExpression:EQ');
+    }
+    pushSchema('SensorRead:KEY_DOWN');
+    pushSchema('SensorRead:マウスが押されている');
+    if (!canTouch) pushSchema('CompareExpression:GT');
+    return out.slice(0, 4);
+  }
+  const rawInput = parent.inputs[location.input];
+  const slotChild: BlockTree | undefined = Array.isArray(rawInput)
+    ? (typeof location.index === 'number' ? rawInput[location.index] : undefined)
+    : rawInput;
+  const isTextSlot = (parent.schemaId === 'Say' && location.input === 'value') ||
+    (parent.schemaId === 'Ask' && location.input === 'question') ||
+    (['Broadcast', 'BroadcastAndWait'].includes(parent.schemaId) && location.input === 'message') ||
+    (parent.schemaId === 'LooksCommand:SET_SELF_TEXT' && location.input === 'args' && location.index === 0) ||
+    (['LooksCommand:SET_TARGET_TEXT', 'LooksCommand:SET_INPUT'].includes(parent.schemaId) && location.input === 'args' && location.index === 1) ||
+    (slotChild?.schemaId === 'StringLiteral' && !['SensorRead:TOUCHING', 'SensorRead:KEY_DOWN', 'MotionCommand:GOTO_PART', 'MotionCommand:POINT_TO', 'SoundCommand:SAMPLE', 'SoundCommand:SAMPLE_WAIT', 'LooksCommand:SET_COSTUME', 'LooksCommand:SET_BACKDROP', 'LooksCommand:SET_COLOR', 'PenCommand:SET_COLOR'].includes(parent.schemaId));
+  if (isTextSlot) {
+    if (afterAsk) pushSchema('SensorRead:答え');
+    pushSchema('VariableRead');
+    if (!afterAsk) pushSchema('SensorRead:答え');
+    pushSchema('BuiltinCall:つなぐ');
+    pushSchema('StringLiteral');
+    return out.slice(0, 4);
+  }
+  pushSchema('VariableRead');
+  pushSchema('BinaryExpression:ADD');
+  pushSchema('BuiltinCall:乱数');
+  if (afterAsk) pushSchema('SensorRead:答え');
+  else pushSchema('BinaryExpression:SUB');
+  return out.slice(0, 4);
 }
 
 function assistListedSplits(listed: AssistListed, project: Project, ctx: AssistContext) {
@@ -321,25 +646,25 @@ function assistCandidatesAsWritten(project: Project, basis: string, context: Ass
   let unread: string | null = null;
   let nearest: Set<string> | null = null;
   const conditionWritten = /^もし/.test(data.text) || assistConditionEnds(range.text, project).length > 0;
-  for (const p of pool) {
-    if (p.layer === 6 && hasHigher) continue;
+  const evaluatePoolEntry = (p: AssistPoolEntry, skipLayer6Guard = false): boolean => {
+    if (!skipLayer6Guard && p.layer === 6 && hasHigher) return true;
     const key = p.text.replace(/[\s。]/g, '');
-    if (key === range.text.replace(/[\s。]/g, '') || seen.has(key)) continue;
+    if (key === range.text.replace(/[\s。]/g, '') || seen.has(key)) return true;
     const canonical = assistCanonical(p.text, ctx, previous);
-    if (!canonical) continue;
+    if (!canonical) return true;
     const expandedSpan = p.start !== range.start || p.end !== range.end;
-    const effectiveWant = expandedSpan ? null : want;
+    const effectiveWant = expandedSpan || skipLayer6Guard ? null : want;
     const frames = assistAstFrames(canonical.ast, project, ctx);
     const meaning = assistMeaningMatch(effectiveWant, frames);
-    if (!meaning) continue;
-    if (conditionWritten && !assistKeepsCondition(canonical.ast, range.text, assistConditionEnds(p.text, project).length > 0, project, ctx)) continue;
-    if (assistListAllSaid(data) && canonical.ast.body?.[0]?.kind !== 'ForEach') continue;
-    if (!effectiveWant && !ASSIST_SAY_WORDS.test(range.text) && frames?.some(f => f.said.some(v => v !== '' && !basis.includes(v)))) continue;
-    if (meaning.nameOnly && unread !== null && meaning.actions !== unread) continue;
-    if (!effectiveWant && !assistFamiliesWritten(canonical.ast, data, new Set([...Object.keys(ASSIST_FAMILY_WORDS).filter(k => k !== 'SoundCommand'), ...familyNamed ? [] : ASSIST_DATA_KINDS]))) continue;
-    if (!effectiveWant && !ASSIST_FAMILY_WORDS.PenCommand.test(data.text.replace(/「[^「」]*」|『[^『』]*』/g, '')) && assistKindsOps(canonical.ast).some(k => ['PenCommand:UP', 'PenCommand:DOWN', 'PenCommand:SET_SIZE'].includes(k))) continue;
-    if (!effectiveWant && !/タイマー|たいまー|秒|びょう|時間|じかん/.test(data.text.replace(/「[^「」]*」|『[^『』]*』/g, '')) && assistKindsOps(canonical.ast).some(k => k.startsWith('TimerReset'))) continue;
-    if (effectiveWant && (nearest ? !assistFamiliesWritten(canonical.ast, data, nearest) : effectiveWant.some(f => f.objects?.length) && !assistFamiliesWritten(canonical.ast, data, new Set(), true))) continue;
+    if (!meaning) return true;
+    if (conditionWritten && !assistKeepsCondition(canonical.ast, range.text, assistConditionEnds(p.text, project).length > 0, project, ctx)) return true;
+    if (assistListAllSaid(data) && canonical.ast.body?.[0]?.kind !== 'ForEach') return true;
+    if (!effectiveWant && !ASSIST_SAY_WORDS.test(range.text) && frames?.some(f => f.said.some(v => v !== '' && !basis.includes(v)))) return true;
+    if (meaning.nameOnly && unread !== null && meaning.actions !== unread) return true;
+    if (!effectiveWant && !assistFamiliesWritten(canonical.ast, data, new Set([...Object.keys(ASSIST_FAMILY_WORDS).filter(k => k !== 'SoundCommand'), ...familyNamed ? [] : ASSIST_DATA_KINDS]))) return true;
+    if (!effectiveWant && !ASSIST_FAMILY_WORDS.PenCommand.test(data.text.replace(/「[^「」]*」|『[^『』]*』/g, '')) && assistKindsOps(canonical.ast).some(k => ['PenCommand:UP', 'PenCommand:DOWN', 'PenCommand:SET_SIZE'].includes(k))) return true;
+    if (!effectiveWant && !/タイマー|たいまー|秒|びょう|時間|じかん/.test(data.text.replace(/「[^「」]*」|『[^『』]*』/g, '')) && assistKindsOps(canonical.ast).some(k => k.startsWith('TimerReset'))) return true;
+    if (effectiveWant && (nearest ? !assistFamiliesWritten(canonical.ast, data, nearest) : effectiveWant.some(f => f.objects?.length) && !assistFamiliesWritten(canonical.ast, data, new Set(), true))) return true;
     const allowed = p.allowedSchemas || new Set(contextHints.filter(h => h.mode === 'statement' && h.enabled).map(h => hintSchemaId(h.id)));
     const localNames = new Set([...(ctx.args || []), ...(ctx.localNames || [])]);
     const knownFor = (actor: string | null | undefined) => new Set([...(project.projectData?.variables || []), ...(project.projectData?.lists || []), ...(project.components.find(c => c.id === actor)?.localData?.variables || []), ...(project.components.find(c => c.id === actor)?.localData?.lists || [])].map(n => n.name));
@@ -367,7 +692,7 @@ function assistCandidatesAsWritten(project: Project, basis: string, context: Ass
         const owner = ref?.kind === 'named' ? project.components.find(c => c.name === ref.name) : project.components.find(c => c.id === ctx.targetId);
         if (!owner || !EVENT_BY_TYPE[owner.type]?.includes(node.heading.event)) forbidden = true;
       }
-      if (['VariableRead', 'ListRead'].includes(node.kind) && !knownNames.has(node.name) && !localNames.has(node.name)) forbidden = true;
+      if (['VariableRead', 'ListRead'].includes(node.kind) && (node.name || !skipLayer6Guard) && !knownNames.has(node.name) && !localNames.has(node.name)) forbidden = true;
       if (['Assignment', 'NumericUpdate', 'ListAppend', 'ListInsert', 'ListReplace', 'ListDelete', 'ListClear'].includes(node.kind) && node.target?.name && !knownNames.has(node.target.name) && !localNames.has(node.target.name)) forbidden = true;
       if (node.kind === 'UserActionCall' && !project.actions.some(a => a.name === node.name)) forbidden = true;
       if (node.kind === 'UserFunctionCall' && !project.functions.some(a => a.name === node.name)) forbidden = true;
@@ -380,20 +705,20 @@ function assistCandidatesAsWritten(project: Project, basis: string, context: Ass
     };
     visit(canonical.ast);
     if (p.schemaId?.startsWith('Heading:')) forbidden = forbidden || !!ctx.definitionKind || ctx.targetId === 'stage';
-    if (forbidden) continue;
+    if (forbidden) return true;
     const start = p.start ?? range.start;
     const pEnd = p.end ?? range.end;
     const written = (p.text.endsWith('。') && basis[pEnd] === '。' ? p.text.slice(0, -1) : p.text).replace(/\n/g, () => '\n' + ' '.repeat(range.indent));
     const keptNext = assistNextSubject(basis, start, pEnd, written, range.indent, ctx, project, topic);
     const end = keptNext ? (basis + '\n').indexOf('\n', keptNext.at) : pEnd;
     const shown = keptNext && assistCanonical((written + keptNext.between + basis.slice(keptNext.at, end)).replace(new RegExp('\\n[ \\t]{0,' + range.indent + '}', 'g'), '\n'), ctx, previous);
-    if (keptNext && !shown) continue;
+    if (keptNext && !shown) return true;
     const text = shown ? shown.text : p.text;
     const source = shown ? text.replace(/\n/g, () => '\n' + ' '.repeat(range.indent)) : written;
     const replacement = basis.slice(0, start) + source + basis.slice(end);
     let valid = false;
     const following = basis.slice(end).split('\n').slice(1).find(line => line.trim() && line.match(/^\s*/)![0].length <= range.indent);
-    if (following && /^そうでなければ、/.test(following.trim()) && canonical.ast.body?.[0]?.kind !== 'IfStatement') continue;
+    if (following && /^そうでなければ、/.test(following.trim()) && canonical.ast.body?.[0]?.kind !== 'IfStatement') return true;
     try {
       const parsed = parseSyntax(replacement, ctx);
       const next = parsed.syntaxDiagnostics[0];
@@ -412,7 +737,16 @@ function assistCandidatesAsWritten(project: Project, basis: string, context: Ass
       (meaning.missing ? partial : out).push(cand);
     }
     const taken = out.length + partial.length;
-    if (taken >= ASSIST_MAX || !hasHigher && taken >= 2 || now() - started > ASSIST_BUDGET_MS) break;
+    return !(taken >= ASSIST_MAX || (!skipLayer6Guard && !hasHigher && taken >= 2) || (!skipLayer6Guard && now() - started > ASSIST_BUDGET_MS));
+  };
+  for (const p of pool) {
+    if (!evaluatePoolEntry(p)) break;
+  }
+  if (!out.length && !partial.length && ctx.targetId !== 'stage' && !ctx.definitionKind && !data.headerEvent && state.fuzzyRemaining > 0) {
+    for (const rescued of assistCompoundRescue(range.text, data, project, basis, range, ctx, state)) {
+      const schemaId = rescued.schemaId || 'IfStatement';
+      if (!evaluatePoolEntry({ text: rescued.text, schemaId, label: BLOCK_SCHEMA_BY_ID.get(schemaId)?.label || rescued.text, origin: 'S2', layer: 2, rank: 0, filled: 0, order: pool.length, start: range.start, end: range.end }, true)) break;
+    }
   }
   if (!want) return out;
   const shownList = (out.length ? [...out.filter(c => !c.meaning || c.meaning.explicit), ...out.filter(c => c.meaning && !c.meaning.explicit)] : partial.sort((a, b) => a.meaning!.missing - b.meaning!.missing)).slice(0, hasHigher ? ASSIST_MAX : 2);

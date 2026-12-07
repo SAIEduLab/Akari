@@ -1,10 +1,12 @@
+import { keySurface } from './02-language-contracts.ts';
 import { buildSymbols } from './03-default-assets.ts';
 import { parseSyntax } from './04-syntax-expressions.ts';
-import { keyWord, readSentenceHeading, sentenceActorSource } from './04-syntax-sentences.ts';
+import { KEY_ALIASES, keyWord, readSentenceHeading, sentenceActorSource } from './04-syntax-sentences.ts';
 import { documentSyntaxItems } from './07-semantic-analysis-core.ts';
 import { analyzeAst } from './07-semantic-analysis.ts';
-import { searchIntent } from './09-editor-search-core.ts';
-import { ASSIST_DATA_KINDS, ASSIST_MAX_COND_ENDS, ASSIST_PART_VERBS, assistEscapeRegex, assistLongestFirst, assistNodes, assistNumberText, assistVerificationContext } from './09-assist-normalize.ts';
+import { searchReading } from './09-editor-sessions.ts';
+import { hasNegatedClause, hasNegatedCondition, searchIntent } from './09-editor-search-core.ts';
+import { ASSIST_DATA_KINDS, ASSIST_MAX_COND_ENDS, ASSIST_PART_VERBS, assistEscapeRegex, assistLongestFirst, assistNodes, assistNumberText, assistSeeds, assistVerificationContext } from './09-assist-normalize.ts';
 import type { AssistContext, AssistData, AssistGot, AssistMeaning, AssistNode, AssistQuantity, AssistWant, AssistWorkCheckBaseline, AssistWorkCheckCache } from '../types/assist.d.ts';
 import type { Diagnostic } from '../types/compiled.d.ts';
 import type { Project } from '../types/project.d.ts';
@@ -493,7 +495,7 @@ export function assistSemanticObligations(written: string, ast: Script | null, p
   const tree = JSON.stringify(ast, (key, value: unknown) => key === 'sourceSpan' ? undefined : value);
 
   // 1. Repetition & count preservation
-  const isBreakPhrase = /くり返しを(?:やめる|ぬける|抜ける|終える|おえる|止める|とめる)/.test(plain) || /このくり返しを終え/.test(plain);
+  const isBreakPhrase = /(?:くり返し|くりかえし)を?(?:やめる|ぬける|抜ける|終える|おえる|止める|とめる)/.test(plain) || /この(?:くり返し|くりかえし)を終え/.test(plain);
   const repeatCountMatch = /(?<![一二三四五六七八九十\d])(\d+)回(?:くり返|繰返|くりかえ|する|行う|やる|実行|ループ|リピート)/.exec(plain) ||
     /(?:のを|ことを|これらを|これを|この(?:二つ|2つ|ふたつ|三つ|3つ|みっつ)を)(\d+)回/.exec(plain);
   if (!isBreakPhrase && repeatCountMatch) {
@@ -645,3 +647,237 @@ export function assistKeepsWritten(project: Project, written: string, text: stri
 // Something done until then (星にふれるまで右に動く, not 〜まで待つ, 〜まで止まる or 〜まで alone).
 export const assistDoneUntil = (written: string, project: Project) =>
   assistConditionEnds(written, project).some(at => written.slice(at - 2, at) === 'まで' && /^、?\s*[^。\s]/.test(written.slice(at)) && !/^、?\s*(?:ずっと)?(?:待|ま[つちっ]|止ま|とま)/.test(written.slice(at)));
+
+export function assistAstHasSemanticErrors(
+  ast: Script,
+  project: Project,
+  ctx: AssistContext,
+  allowFunctionMissingReturn = false,
+): boolean {
+  const definition = typeof ctx.definition === 'object' ? ctx.definition : null;
+  const kind = ctx.definitionKind ?? null;
+  const targetId = kind ? null : ctx.targetId ?? 'stage';
+  const targetType = kind ? null : ctx.targetType ?? project.components.find(c => c.id === targetId)?.type ?? 'stage';
+  const diagnostics: Diagnostic[] = [];
+  try {
+    documentSyntaxItems(
+      ast,
+      'script:near',
+      { ownerId: targetId ?? 'stage', targetId, targetType, event: kind ? null : ctx.event ?? 'start', args: ctx.args ?? [], definition, definitionKind: kind },
+      project,
+      diagnostics,
+    );
+    diagnostics.push(...analyzeAst(ast, project, { ...ctx, targetId: targetId ?? 'stage', targetType: targetType ?? 'stage', definition }));
+  } catch {
+    return true;
+  }
+  const filtered = allowFunctionMissingReturn && kind === 'function'
+    ? diagnostics.filter(d => !(d.code === 'S306' && d.message.includes('いちばん 下の 行は')))
+    : diagnostics;
+  return filtered.length > 0;
+}
+
+function collectAstNumbers(node: unknown, out: { value: number; unit: string | null }[], unit: string | null = null): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectAstNumbers(item, out, unit);
+    return;
+  }
+  const n = node as { kind?: string; op?: string; name?: string; unit?: string; value?: unknown; list?: unknown; index?: unknown; args?: unknown[]; count?: unknown };
+  if (n.kind === 'QuantityLiteral') {
+    collectAstNumbers(n.value, out, typeof n.unit === 'string' ? n.unit : null);
+    return;
+  }
+  if (n.kind === 'ListRead') {
+    collectAstNumbers(n.list, out, null);
+    collectAstNumbers(n.index, out, '番目');
+    return;
+  }
+  if (n.kind === 'BuiltinCall' && n.name === 'STRING_CHAR' && Array.isArray(n.args)) {
+    collectAstNumbers(n.args[0], out, null);
+    collectAstNumbers(n.args[1], out, '番目');
+    return;
+  }
+  if (n.kind === 'LooksCommand' && (n.op === 'FORWARD_LAYERS' || n.op === 'BACKWARD_LAYERS') && Array.isArray(n.args)) {
+    collectAstNumbers(n.args[0], out, 'つ');
+    for (const rest of n.args.slice(1)) collectAstNumbers(rest, out, null);
+    return;
+  }
+  if (n.kind === 'SoundCommand' && (n.op === 'PITCH_UP' || n.op === 'PITCH_DOWN') && Array.isArray(n.args)) {
+    collectAstNumbers(n.args[0], out, '段階');
+    for (const rest of n.args.slice(1)) collectAstNumbers(rest, out, null);
+    return;
+  }
+  if (n.kind === 'CloneCommand' && n.count) {
+    collectAstNumbers(n.args, out, null);
+    collectAstNumbers(n.count, out, 'つ');
+    return;
+  }
+  if (n.kind === 'UnaryExpression' && n.op === 'NEG' && (n.value as { kind?: string; value?: unknown } | undefined)?.kind === 'NumberLiteral') {
+    out.push({ value: -Number((n.value as { value?: unknown }).value), unit });
+    return;
+  }
+  if (n.kind === 'NumberLiteral' && typeof n.value === 'number') {
+    out.push({ value: n.value, unit });
+    return;
+  }
+  for (const [k, v] of Object.entries(n)) {
+    if (k !== 'sourceSpan' && v && typeof v === 'object') collectAstNumbers(v, out, null);
+  }
+}
+
+function sameAssistUnit(written: string | null, astUnit: string | null): boolean {
+  return written === astUnit || (written === 'count' && astUnit === 'つ') || (written === 'つ' && astUnit === 'count');
+}
+
+function textMentionsTarget(rawText: string, value: string): boolean {
+  if (!value) return false;
+  if (rawText.includes(value)) return true;
+  if (value === '端') return /はし|端/.test(rawText);
+  if (value === 'マウス') return /まうす|マウス/.test(rawText);
+  return false;
+}
+
+function textMentionsKey(rawText: string, canonicalKey: string): boolean {
+  if (!canonicalKey) return false;
+  const reading = searchReading(rawText);
+  const norm = rawText.normalize('NFKC').toLowerCase();
+  const names = new Set<string>([canonicalKey, keySurface(canonicalKey)]);
+  for (const [alias, target] of Object.entries(KEY_ALIASES)) {
+    if (target === canonicalKey) names.add(alias);
+  }
+  for (const name of names) {
+    if (!name) continue;
+    if (rawText.includes(name) || norm.includes(name.normalize('NFKC').toLowerCase())) return true;
+    const nameReading = searchReading(name);
+    if (nameReading && reading.includes(nameReading)) return true;
+  }
+  return false;
+}
+
+// Strict semantic & provenance verification for a single rescued/compound action clause.
+export function assistValidateActionClause(
+  actionRaw: string,
+  candidateText: string,
+  candidateAst: Script,
+  project: Project,
+  ctx: AssistContext,
+): boolean {
+  if (hasNegatedClause(actionRaw)) return false;
+  const stmt = candidateAst.body?.[0] as AssistNode | undefined;
+  if (!stmt || candidateAst.body.length !== 1) return false;
+  const symbols = ctx.symbols || buildSymbols(project);
+  const aData = assistSeeds(actionRaw, symbols, ctx);
+  const rawPlain = actionRaw.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, '');
+  const astNums: { value: number; unit: string | null }[] = [];
+  collectAstNumbers(candidateAst.body, astNums);
+  for (const num of aData.numbers) {
+    if (num.unit) {
+      if (!astNums.some(x => x.value === num.value && sameAssistUnit(num.unit, x.unit))) return false;
+    } else if (!astNums.some(x => x.value === num.value)) {
+      return false;
+    }
+  }
+  if (aData.numbers.some(n => !!n.unit) && !aData.numbers.some(n => !n.unit)) {
+    const writtenUnits = aData.numbers.map(n => n.unit).filter((u): u is string => !!u);
+    if (astNums.some(x => x.unit && !writtenUnits.some(w => sameAssistUnit(w, x.unit)))) return false;
+  }
+  const nodes = assistNodes(candidateAst.body);
+  for (const n of nodes) {
+    if (['Say', 'Ask', 'Broadcast', 'BroadcastAndWait'].includes(n.kind)) {
+      if (!ASSIST_SAY_WORDS.test(rawPlain)) return false;
+      const textExpr = (n.value || n.question || n.message) as { kind?: string; value?: unknown } | undefined;
+      if (textExpr?.kind === 'StringLiteral' && typeof textExpr.value === 'string' && !actionRaw.includes(textExpr.value)) return false;
+    }
+    if (n.kind === 'LooksCommand' && n.op === 'SET_SELF_TEXT') {
+      const arg0 = n.args?.[0] as { kind?: string; value?: unknown } | undefined;
+      if (arg0?.kind === 'StringLiteral' && typeof arg0.value === 'string' && !actionRaw.includes(arg0.value)) return false;
+    }
+    if (n.kind === 'LooksCommand' && ['SET_TARGET_TEXT', 'SET_INPUT'].includes(String(n.op))) {
+      const arg0 = n.args?.[0] as { kind?: string; value?: unknown } | undefined;
+      const arg1 = n.args?.[1] as { kind?: string; value?: unknown } | undefined;
+      if (arg0?.kind === 'StringLiteral' && typeof arg0.value === 'string' && !actionRaw.includes(arg0.value)) return false;
+      if (arg1?.kind === 'StringLiteral' && typeof arg1.value === 'string' && !actionRaw.includes(arg1.value)) return false;
+    }
+    if ((n.kind === 'MotionCommand' && ['GOTO_PART', 'POINT_TO'].includes(String(n.op))) || (n.kind === 'CloneCommand' && n.op === 'CREATE_TARGET')) {
+      const arg0 = n.args?.[0] as { kind?: string; value?: unknown } | undefined;
+      if (arg0?.kind === 'StringLiteral' && typeof arg0.value === 'string') {
+        if (!textMentionsTarget(actionRaw, arg0.value)) return false;
+        if (n.kind === 'MotionCommand') {
+          const causativeRe = new RegExp('「?' + assistEscapeRegex(arg0.value) + '」?を(?:動か|うごか|すす|進|回|まわ|ジャンプ|とば|飛ば|歩か|あるか|走ら|はしら)');
+          if (causativeRe.test(actionRaw)) return false;
+          if (n.op === 'GOTO_PART' && !/(?:ところ|ばしょ|場所|位置|いち|行く|いく|行っ|いっ|移動|いどう|とぶ|飛ぶ|ワープ|わーぷ|追いかけ|おいかけ|近寄|ちかよ)/.test(rawPlain)) return false;
+          if (n.op === 'POINT_TO' && !/(?:向く|むく|向い|むい|向ける|むける|方向|ほうこう|見る|みる|方へ|ほうへ|方を|ほうを)/.test(rawPlain)) return false;
+        }
+      }
+    }
+    if ((n.kind === 'LooksCommand' && ['SET_COSTUME', 'SET_BACKDROP'].includes(String(n.op))) || (n.kind === 'SoundCommand' && ['SAMPLE', 'SAMPLE_WAIT'].includes(String(n.op)))) {
+      const arg0 = n.args?.[0] as { kind?: string; value?: unknown } | undefined;
+      if (arg0?.kind === 'StringLiteral' && typeof arg0.value === 'string' && !actionRaw.includes(arg0.value)) return false;
+    }
+    if (n.kind === 'SensorRead' && ['TOUCHING', 'DISTANCE_TO', 'KEY_DOWN'].includes(String(n.sensor))) {
+      const arg = n.arg as { kind?: string; value?: unknown } | undefined;
+      if (arg?.kind === 'StringLiteral' && typeof arg.value === 'string') {
+        const okKey = n.sensor === 'KEY_DOWN' && textMentionsKey(actionRaw, arg.value);
+        if (!okKey && !textMentionsTarget(actionRaw, arg.value)) return false;
+      }
+    }
+    if (['Assignment', 'NumericUpdate', 'ListAppend', 'ListInsert', 'ListReplace', 'ListDelete', 'ListClear'].includes(n.kind)) {
+      if (n.target?.name && !actionRaw.includes(n.target.name)) return false;
+    }
+    if (['VariableRead', 'ListRead'].includes(n.kind)) {
+      if (n.name && !actionRaw.includes(n.name)) return false;
+    }
+    if (n.kind === 'WaitTime' && !/(?:待|ま[つちって]|休|やす[むみめ]|待機|たいき|停止|ていし|ウェイト|うえいと|じっと|寝|ね[るて]|眠|ねむ[るっ]|経つ|たつ|時間|じかん|止ま|とま)/.test(rawPlain)) return false;
+    if (n.kind === 'LooksCommand' && n.op === 'SET_SCALE' && !/(?:大き|おおき|小さ|ちいさ|サイズ|さいず|縮|ちぢ|広|ひろ|膨ら|ふくら|でか|巨大|きょだい|ビッグ|びっぐ|ミニ|みに|半分|はんぶん|倍|ばい|拡大|縮小|かくだい|しゅくしょう|もと|元)/.test(rawPlain)) return false;
+    if (n.kind === 'LooksCommand' && ['FORWARD_LAYERS', 'BACKWARD_LAYERS'].includes(String(n.op)) && !/(?:重なり|かさなり|手前|てまえ|奥|おく|前|まえ|後ろ|うしろ|上|うえ|下|した|層|そう|レイヤー|れいやー|一番|いちばん|最前面|最背面)/.test(rawPlain)) return false;
+    if (n.kind === 'CloneCommand' && !/(?:コピー|こぴー|クローン|くろーん|複製|ふくせい|分身|ぶんしん)/.test(rawPlain)) return false;
+    if (n.kind === 'MotionCommand' && !/(?:進|すす|動|うご|行|い[くっき]|移動|いどう|走|はし|歩[くきい]|ある[くきい]|右|左|上|下|前|後|うしろ|みぎ|ひだり|うえ|した|まえ|向|む[くけい]|回|まわ|ところ|ばしょ|場所|位置|ジャンプ|じゃんぷ|跳|と[ぶん]|はね|戻|もど|方|よこ|たて|横|縦|座標|飛|ワープ|わーぷ)/.test(rawPlain)) return false;
+    if (n.kind === 'SoundCommand') {
+      const hasNamedSound = aData.names.some(nm => nm.kind === 'sound' && actionRaw.includes(nm.name));
+      if (['TONE', 'TONE_WAIT'].includes(String(n.op))) {
+        if (!hasNamedSound && !/(?:音|おと|鳴|なら|曲|メロディ|歌|うた|ド|レ|ミ|ファ|ソ|ラ|シ|ピアノ|びーぷ|ビープ|出|だ[すし]|再生|さいせい|ひく|弾く)/.test(rawPlain)) return false;
+      } else if (n.op === 'SET_VOLUME') {
+        if (!/(?:音|おと|音量|声|こえ|ボリューム|ぼりゅーむ|ミュート|みゅーと|消音|しょうおん|静か|しずか|うるさ)/.test(rawPlain)) return false;
+      } else if (['PITCH_UP', 'PITCH_DOWN'].includes(String(n.op))) {
+        if (!/(?:音|おと|音程|おんてい|高|たか|低|ひく|ピッチ|ぴっち|半音|はんおん)/.test(rawPlain)) return false;
+      } else if (!ASSIST_FAMILY_WORDS.SoundCommand.test(rawPlain) && !hasNamedSound) {
+        return false;
+      }
+    }
+    if (n.kind === 'PenCommand' && ['UP', 'DOWN', 'SET_SIZE'].includes(String(n.op)) && !ASSIST_FAMILY_WORDS.PenCommand.test(rawPlain)) return false;
+  }
+  const want = assistMeaningFrames(aData, project, ctx, actionRaw);
+  if (want) {
+    const matched = assistMeaningMatch(want, assistAstFrames(candidateAst, project, ctx));
+    if (!matched || matched.missing > 0) return false;
+  }
+  if (!assistKeepsWritten(project, actionRaw, candidateText, candidateAst, ctx)) return false;
+  return true;
+}
+
+export function assistValidateConditionClause(rawCond: string, conditionNode: unknown): boolean {
+  if (!conditionNode || typeof conditionNode !== 'object') return false;
+  const condTree = JSON.stringify(conditionNode, (k, v: unknown) => k === 'sourceSpan' ? undefined : v);
+  if (hasNegatedCondition(rawCond) && !/"op":"(?:NOT|NEQ)"/.test(condTree)) return false;
+  const condNumbers = assistSeeds(rawCond, null, {}).numbers;
+  const condAstNums: { value: number; unit: string | null }[] = [];
+  collectAstNumbers(conditionNode, condAstNums);
+  const strictCondUnits = new Set(['歩', '秒', '度', '％', 'Hz', '番目']);
+  for (const num of condNumbers) {
+    if (num.unit && strictCondUnits.has(num.unit)) {
+      if (!condAstNums.some(x => x.value === num.value && x.unit === num.unit)) return false;
+    }
+  }
+  for (const n of assistNodes(conditionNode)) {
+    if (['VariableRead', 'ListRead'].includes(n.kind) && n.name && !rawCond.includes(n.name)) return false;
+    if (n.kind === 'SensorRead' && ['TOUCHING', 'DISTANCE_TO', 'KEY_DOWN'].includes(String(n.sensor))) {
+      const arg = n.arg as { kind?: string; value?: unknown } | undefined;
+      if (arg?.kind === 'StringLiteral' && typeof arg.value === 'string') {
+        const okKey = n.sensor === 'KEY_DOWN' && textMentionsKey(rawCond, arg.value);
+        if (!okKey && !textMentionsTarget(rawCond, arg.value)) return false;
+      }
+    }
+  }
+  return true;
+}

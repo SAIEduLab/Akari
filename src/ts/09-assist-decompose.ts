@@ -4,12 +4,12 @@ import { CONDITION_FORMS, SENTENCE_FORMS, parseCondition, parseExpression, parse
 import { sentenceHeadingSource, sentenceQuantity } from './04-syntax-sentences.ts';
 import { MEIJIN_WORD, meijinDictionary, meijinRewrite, meijinWordCheck, meijinWordSpelling, meijinWordTest } from './04-meijin-syntax.ts';
 import { BLOCK_SCHEMA_BY_ID, syntaxSchema } from './05-command-presentation.ts';
-import { formatScript } from './06-source-formatting.ts';
+import { formatExpression, formatScript } from './06-source-formatting.ts';
 import { BASIC_BLOCK_SCHEMA_IDS, searchReading } from './09-editor-sessions.ts';
-import { BLOCK_SEARCH_SYNONYMS, hintSchemaId, matchesSearch, searchIntent, searchQueryVariants } from './09-editor-search-core.ts';
+import { BLOCK_SEARCH_SYNONYMS, buildSoftSearchIndex, hasNegatedClause, hintSchemaId, matchesSearch, rankSoftSearchEntries, searchIntent, searchQueryVariants } from './09-editor-search-core.ts';
 import { ASSIST_MAX, ASSIST_MAX_CLAUSES, ASSIST_MAX_DEPTH, ASSIST_MAX_SKELETONS, assistCanonical, assistCanonicalTemplate, assistClauseForms, assistEscapeRegex, assistLongestFirst, assistNormalizeLattice, assistNumberText, assistSeeds, assistSplit } from './09-assist-normalize.ts';
-import { assistConditionEnds } from './09-assist-verify.ts';
-import type { AssistContext, AssistData, AssistFilled, AssistHint, AssistNameKind, AssistRange, AssistRanked, AssistRow, AssistRunState, AssistSkeleton, AssistSource } from '../types/assist.d.ts';
+import { assistAstHasSemanticErrors, assistConditionEnds, assistValidateActionClause, assistValidateConditionClause } from './09-assist-verify.ts';
+import type { AssistContext, AssistData, AssistFilled, AssistHint, AssistNameKind, AssistRange, AssistRanked, AssistRow, AssistRunState, AssistSkeleton, AssistSource, SoftSlotFacts } from '../types/assist.d.ts';
 import type { BlockSchema } from '../types/blocks.d.ts';
 import type { RoleSlot } from '../types/parse.d.ts';
 import type { Project } from '../types/project.d.ts';
@@ -228,13 +228,14 @@ export function assistFillHint(hint: AssistHint, data: AssistData, project: Proj
   } catch { return null; }
 }
 
-export function assistSearch(project: Project, basis: string, range: AssistRange, ctx: AssistContext, data: AssistData, state?: AssistRunState): AssistRow[] {
+export function assistSearch(project: Project, basis: string, range: AssistRange, ctx: AssistContext, data: AssistData, state?: AssistRunState, allowSoft = true): AssistRow[] {
   type Found = { schemaId: string; origin: string; layer: number; rank: number; fragment: boolean; order: number; intent: SearchIntent | null | undefined; exact: boolean; inText: boolean | undefined };
   const all = hintCandidates(project, ctx.targetId, { ...ctx, source: basis, start: range.lineStart + range.indent, end: range.lineEnd });
   const candidates: AssistHint[] = all.filter(h => h.mode === 'statement' && h.enabled);
   if (range.indent === 0 && (/、$/.test(range.text) || /(?:たら|とき|ごと|たび)、?$/.test(range.text))) candidates.push(...assistHeadings(project, ctx, data));
   const ranked: AssistRow[] = [];
   const fallbacks: AssistRow[] = [];
+  const softEligible = new Map<string, { h: AssistHint; id: string; order: number }>();
   const matchedCache = new Map<string, boolean>();
   const match = (words: string, seed: string) => {
     const key = words + '\0' + seed;
@@ -312,6 +313,7 @@ export function assistSearch(project: Project, basis: string, range: AssistRange
     if (h.binding && ['scalar', 'list'].includes(h.binding.kind) && !dataKind && /^.+?を(?:\d+|[一二三四五六七八九十]|マイナス)/.test(data.text) && ((h.binding.kind === 'list' ? project.projectData?.lists : project.projectData?.variables) || []).length !== 1) continue;
     if (dataKind && /^LooksCommand:SET_SCALE$/.test(id) && mainIntent?.schemaId !== 'LooksCommand:SET_SCALE') continue;
     if (id === 'UserActionCall' && !data.names.some(n => n.kind === 'action')) continue;
+    if (!softEligible.has(h.id)) softEligible.set(h.id, { h, id, order });
     const own = [...(terms.text || []), ...(terms.synonyms || []), ...(terms.verbForms || []), ...(terms.nounForms || [])];
     const shortWords = [...own, ...(terms.text || []).flatMap(word => word.replace(/\d+(?:\.\d+)?(?:つ|段階|秒|歩|回|番目|度|％)/g, '').split(/[をにへとでがはの、。\d]+/))];
     const keyHit = id === 'Heading:keyDown' && data.keys.some(key => match(h.text, keySurface(key)));
@@ -391,6 +393,49 @@ export function assistSearch(project: Project, basis: string, range: AssistRange
     return t && match([...(t.text || []), ...(t.synonyms || []), ...(t.verbForms || []), ...(t.nounForms || [])].join(' '), verb);
   }));
   ranked.push(...fallbacks.filter(r => !anyVerb && r.boundKinds!.some(kind => !covered.has(kind))));
+  if (allowSoft && !ranked.length && ctx.targetId !== 'stage' && !ctx.definitionKind && data.clauses.length <= 1 && !data.headerEvent && !hasNegatedClause(data.text) && (!state || state.fuzzyRemaining > 0) && softEligible.size > 0) {
+    const softIndex = buildSoftSearchIndex(candidates, candidates.map(h => {
+      const t = h.terms;
+      return {
+        id: h.id,
+        schemaId: hintSchemaId(h.id).replace(/:timed$/, ''),
+        terms: [...(t?.text || [h.text.split('\n')[0]]), ...(t?.synonyms || []), ...(t?.verbForms || []), ...(t?.nounForms || []), ...(t?.intent || []), ...(t?.acceptedReadings || [])],
+      };
+    }));
+    const facts: SoftSlotFacts = {
+      units: data.numbers.map(n => n.unit).filter((u): u is string => !!u),
+      hasStrings: data.strings.length > 0,
+      nameKinds: data.names.map(n => n.kind),
+      plainText: data.text.replace(/「[^「」]*」|『[^『』]*』|【[^【】]*】/g, ''),
+    };
+    const softHits = rankSoftSearchEntries(data.text, softIndex, facts, new Set(softEligible.keys()));
+    let addedSoft = 0;
+    for (const hit of softHits.slice(0, 6)) {
+      if (addedSoft >= 2 || (state && state.fuzzyRemaining <= 0)) break;
+      const entry = softEligible.get(hit.id);
+      if (!entry) continue;
+      const filled = assistFillHint(entry.h, data, project, fillContext, null, state);
+      if (!filled || filled.defaultNumericSlots) continue;
+      if (['IfStatement', 'RepeatWhile', 'RepeatUntil', 'WaitUntil'].includes(entry.id) && !filled.conditionFilled) continue;
+      if (state) state.fuzzyRemaining--;
+      const checked = assistCanonical(filled.text, fillContext);
+      if (!checked || !assistValidateActionClause(data.text, checked.text, checked.ast, project, fillContext)) continue;
+      ranked.push({
+        ...filled,
+        schemaId: entry.id,
+        origin: 'S3',
+        layer: 6,
+        rank: 90 + addedSoft,
+        fragment: true,
+        order: candidates.length + entry.order,
+        exact: false,
+        inText: false,
+        wordCount: 0,
+        matchLength: 0,
+      });
+      addedSoft++;
+    }
+  }
   const noImageName = !data.names.some(n => ['costume', 'backdrop'].includes(n.kind));
   for (const row of ranked) {
     row.special = 0;
@@ -596,7 +641,7 @@ function assistResolveLeaf(
 
   // 7. Fall back to assistSearch for this leaf clause.
   const leafSeeds = assistSeeds(clause, ctx.symbols, ctx);
-  const searched = assistSearch(project, basis, range, ctx, leafSeeds, state)
+  const searched = assistSearch(project, basis, range, ctx, leafSeeds, state, false)
     .filter(c => c.layer < 6)
     .sort((a, b) => /^音を出/.test(clause) ? Number(b.schemaId === 'SoundCommand:SAMPLE_WAIT') - Number(a.schemaId === 'SoundCommand:SAMPLE_WAIT') || assistCompare(a, b, ctx) : assistCompare(a, b, ctx));
   const best = searched[0];
@@ -1007,7 +1052,7 @@ export function assistStructuredTransforms(text: string, data: AssistData, proje
       const parsed = assistCanonical(form, ctx);
       if (parsed && !parsed.ast.heading && parsed.ast.body?.[0]?.kind !== 'IfStatement') return parsed.text;
     }
-    const candidates = assistSearch(project, basis, range, ctx, assistSeeds(source, ctx.symbols, ctx), state).filter(c => c.layer < 6).sort((a, b) => assistCompare(a, b, ctx));
+    const candidates = assistSearch(project, basis, range, ctx, assistSeeds(source, ctx.symbols, ctx), state, false).filter(c => c.layer < 6).sort((a, b) => assistCompare(a, b, ctx));
     if (wait) { const sample = candidates.find(c => c.schemaId === 'SoundCommand:SAMPLE_WAIT'); if (sample) return sample.text; }
     return candidates[0]?.text;
   };
@@ -1298,7 +1343,7 @@ export function assistCompose(project: Project, basis: string, range: AssistRang
       } catch {}
     }
     const seeds = assistSeeds(text, ctx.symbols, ctx);
-    const options = assistSearch(project, basis, range, ctx, seeds, state).filter(c => c.layer < 6).sort((a, b) => /^音を出/.test(text) ? Number(b.schemaId === 'SoundCommand:SAMPLE_WAIT') - Number(a.schemaId === 'SoundCommand:SAMPLE_WAIT') || assistCompare(a, b, ctx) : assistCompare(a, b, ctx)).slice(0, 3).map(c => ({ text: c.text, schemaId: c.schemaId, defaultNumericSlots: c.defaultNumericSlots }));
+    const options = assistSearch(project, basis, range, ctx, seeds, state, false).filter(c => c.layer < 6).sort((a, b) => /^音を出/.test(text) ? Number(b.schemaId === 'SoundCommand:SAMPLE_WAIT') - Number(a.schemaId === 'SoundCommand:SAMPLE_WAIT') || assistCompare(a, b, ctx) : assistCompare(a, b, ctx)).slice(0, 3).map(c => ({ text: c.text, schemaId: c.schemaId, defaultNumericSlots: c.defaultNumericSlots }));
     return { options, readable: false };
   });
   const unreadable = parts.filter(p => !p.readable);
@@ -1323,7 +1368,7 @@ export function assistCompose(project: Project, basis: string, range: AssistRang
     }
   }
   if (conditional) {
-    for (const candidate of assistSearch(project, basis, range, ctx, data, state)) {
+    for (const candidate of assistSearch(project, basis, range, ctx, data, state, false)) {
       if (searchReading(candidate.text).startsWith(searchReading(clauses[0] + '、'))) sources.push({ text: candidate.text, schemaId: candidate.schemaId });
     }
   }
@@ -1425,4 +1470,127 @@ export function assistTransforms(text: string, data: AssistData, project: Projec
     }
   }
   return [...out];
+}
+
+// Fill an expression-mode hint for palette search and contextual suggestions without touching assistFillHint.
+export function assistFillExpressionHint(hint: AssistHint, data: AssistData, project: Project, ctx: AssistContext): { text: string; filled: number } | null {
+  if (hint.mode !== 'expression') return null;
+  let expr: Expression;
+  try {
+    expr = parseExpression(hint.text, ctx.symbols, ctx);
+  } catch {
+    try {
+      expr = parseCondition(hint.text, ctx.symbols, ctx, 'plain');
+    } catch { return null; }
+  }
+  let filled = 0;
+  const node = expr as Expression & { sensor?: string; arg?: Expression; left?: Expression; right?: Expression; op?: string; name?: string };
+  if (node.kind === 'SensorRead' && node.sensor === 'TOUCHING') {
+    const owner = project.components.find(c => c.id === ctx.targetId)?.name;
+    const part = data.names.find(n => n.kind === 'part' && n.name !== owner)?.name;
+    if (part) { node.arg = { kind: 'StringLiteral', value: part }; filled++; }
+  } else if (node.kind === 'SensorRead' && node.sensor === 'KEY_DOWN' && data.keys.length) {
+    node.arg = { kind: 'StringLiteral', value: data.keys[0] };
+    filled++;
+  } else if (node.kind === 'CompareExpression') {
+    const varName = data.names.find(n => ['variable', 'argument', 'local'].includes(n.kind))?.name;
+    if (varName) {
+      try { node.left = parseExpression(nameSource(varName), ctx.symbols, ctx); filled++; } catch {}
+    }
+    if (data.numbers.length) {
+      const val = data.numbers[0].value;
+      node.right = val < 0 ? { kind: 'UnaryExpression', op: 'NEG', value: { kind: 'NumberLiteral', value: -val } } : { kind: 'NumberLiteral', value: val };
+      filled++;
+    } else if (data.strings.length) {
+      node.right = { kind: 'StringLiteral', value: data.strings[0] };
+      filled++;
+    }
+  }
+  try {
+    return { text: formatExpression(expr), filled };
+  } catch { return null; }
+}
+
+// Rescue single-line count-repeat and conditional compounds when all earlier assist stages produced no candidates.
+export function assistCompoundRescue(
+  rawText: string,
+  data: AssistData,
+  project: Project,
+  basis: string,
+  range: AssistRange,
+  ctx: AssistContext,
+  state: AssistRunState,
+): AssistSource[] {
+  if (ctx.targetId === 'stage' || ctx.definitionKind || data.headerEvent || state.fuzzyRemaining <= 0) return [];
+  const trimmed = rawText.trim().replace(/[。]+$/, '');
+  if (!trimmed || /以上と|以下と|で、または/.test(trimmed)) return [];
+  const norm = assistNumberText(trimmed);
+  const out: AssistSource[] = [];
+  const seen = new Set<string>();
+  const push = (text: string, schemaId: string) => {
+    const key = text.replace(/[\s。]/g, '');
+    if (seen.has(key) || out.length >= 2) return;
+    seen.add(key);
+    out.push({ text, schemaId });
+  };
+  const resolveBody = (actionRaw: string): string | null => {
+    const clause = actionRaw.trim().replace(/[。、]+$/, '');
+    if (!clause || hasNegatedClause(clause)) return null;
+    const acceptableBody = (text: string): string | null => {
+      const canon = assistCanonical(text, ctx);
+      if (!canon || canon.ast.heading || canon.ast.body?.length !== 1 || canon.ast.body[0].kind === 'IfStatement') return null;
+      if (!assistValidateActionClause(clause, canon.text, canon.ast, project, ctx)) return null;
+      const isBreak = canon.ast.body[0].kind === 'Break';
+      if (!isBreak && assistAstHasSemanticErrors(canon.ast, project, ctx, true)) return null;
+      return canon.text;
+    };
+    for (const form of assistClauseForms(clause).slice(0, 1)) {
+      if (state.fuzzyRemaining <= 2) break;
+      state.fuzzyRemaining--;
+      const okBody = acceptableBody(form);
+      if (okBody) return okBody;
+    }
+    if (state.fuzzyRemaining <= 0) return null;
+    const bodySeeds = assistSeeds(clause, ctx.symbols, ctx);
+    if (bodySeeds.clauses.length > 1) return null;
+    const hits = assistSearch(project, basis, range, ctx, bodySeeds, state).sort((a, b) => assistCompare(a, b, ctx));
+    for (const hit of hits) {
+      if (hit.defaultNumericSlots) continue;
+      const okBody = acceptableBody(hit.text);
+      if (okBody) return okBody;
+    }
+    return null;
+  };
+  const mRep = /^(\d+)(?:回|かい)(?!め|目|番|ばん)、?\s*(.+)$/.exec(norm);
+  if (mRep && Number(mRep[1]) >= 1 && !/^(?:くり返|繰返|くりかえ)/.test(mRep[2].trim())) {
+    const body = resolveBody(mRep[2]);
+    if (body) push(mRep[1] + '回くり返す。\n' + assistIndentBlock(body), 'RepeatCount');
+  }
+  const mIf = /^もし、?(.+?(?:なら|れば|たら|だら|とき(?:は)?))、?\s*(.+)$/.exec(norm);
+  if (mIf && out.length < 2 && state.fuzzyRemaining > 0) {
+    const rawCond = mIf[1].trim().replace(/[、。]+$/, '');
+    const lattice = assistNormalizeLattice(rawCond, ctx.symbols, ctx);
+    const condProbes = new Set<string>();
+    for (const v of lattice) {
+      const c = v.text.replace(/いじょう/g, '以上').replace(/いか/g, '以下').replace(/おおきければ/g, '大きければ').replace(/ちいさければ/g, '小さければ');
+      condProbes.add(c);
+      condProbes.add(c.replace(/(?:ふれ|さわ|あた|ぶつか)たら$/, () => 'ふれて' + 'いれば').replace(/おさ?れたら$/, () => 'おされて' + 'いれば').replace(/(?:だったら|とき(?:は)?)$/, 'なら'));
+    }
+    let canonicalCond: string | null = null;
+    for (const probe of [...condProbes].slice(0, 3)) {
+      if (state.fuzzyRemaining <= 1) break;
+      state.fuzzyRemaining--;
+      const canon = assistCanonical('もし' + probe + '、\n  何もしない。', ctx);
+      const ifStmt = canon?.ast.body?.[0] as { condition?: unknown } | undefined;
+      if (canon && ifStmt && assistValidateConditionClause(rawCond, ifStmt.condition) && !assistAstHasSemanticErrors(canon.ast, project, ctx, true)) {
+        canonicalCond = canon.text.split('\n')[0].replace(/^もし/, '').replace(/、$/, '');
+        break;
+      }
+    }
+    if (canonicalCond) {
+      const body = resolveBody(mIf[2]);
+      if (body) push('もし' + canonicalCond + '、\n' + assistIndentBlock(body), 'IfStatement');
+    }
+  }
+  return out;
 }
