@@ -16,6 +16,7 @@ import {gateCaseIds,nodeProductCaseIds,caseReport,verifyGateCaseReports,currentR
 import {selftestShards,acceptanceShards,browserShards,parseUnit,partItems,verifyPartCoverage,verifyShardPlan,childLimit,childLimitMs} from '../lib/shard-plan.cjs';
 import {partLog,verifyGateShard,verifyAcceptanceShardReceipt,copyUnion,mergedRow,mergeGateShards,mergeAcceptanceShards,mergedKinds,checkPartReport,mergePartReports} from '../lib/shard-evidence.mjs';
 import {sealChildShard,verifyChildShard} from '../lib/child-ux-evidence.mjs';
+import {verifyProvenance} from '../lib/child-ux-contract.mjs';
 import {childUxProvenance} from '../lib/child-ux-observations.mjs';
 import {browserIds as entryBrowserIds} from '../lib/entry-workshop-contract.mjs';
 import {browserContract} from '../lib/verify-browser-results.mjs';
@@ -346,7 +347,14 @@ check('shard-merge:acceptance-collision',()=>{const {dirs,ids}=acceptanceTree('a
 // A sealed composition shard: its files, its steps and its run identity are bound.
 const childProvenance=childUxProvenance();
 function childShard(name){const {dirs}=acceptanceTree(name),dir=dirs.c03;sealChildShard('composition','c03',dir,inputs,childProvenance);return dir;}
-check('child-shard:valid',()=>verifyChildShard('composition','c03',childShard('child-valid'),inputs,childProvenance));
+check('child-shard:valid',()=>{
+  verifyChildShard('composition','c03',childShard('child-valid'),inputs,childProvenance);
+  verifyProvenance({...childProvenance,node:'v24.22.2'},childProvenance);
+  verifyProvenance({...childProvenance,node:'v26.15.1'},childProvenance);
+  assert.throws(()=>verifyProvenance({...childProvenance,node:'v24.22.1'},childProvenance),/older than v24\.22\.2/);
+  assert.throws(()=>verifyProvenance({...childProvenance,node:'v22.99.9'},childProvenance),/older than v24\.22\.2/);
+  assert.throws(()=>verifyProvenance({...childProvenance,node:'24.22.2'},childProvenance),{code:'ERR_ASSERTION',message:/did not match/});
+});
 for(const [name,mutate,message] of [
   ['changed-file',dir=>fs.appendFileSync(path.join(dir,'step-01.log'),' changed'),/step-01\.log/],
   ['extra-file',dir=>fs.writeFileSync(path.join(dir,'unlisted.json'),'{}'),/shard file set/],
