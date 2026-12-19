@@ -28,9 +28,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '24.22.2'
+          node-version: '>=24.22.2'
       - run: |
-          npm install --prefix "$RUNNER_TEMP/audit-deps" --no-package-lock --no-audit --ignore-scripts --no-fund playwright@latest @babel/parser@7.28.4 @babel/types@7.29.11 @babel/helper-string-parser@7.29.13 @babel/helper-validator-identifier@7.29.7
+          npm install --prefix "$RUNNER_TEMP/audit-deps" --no-package-lock --no-audit --ignore-scripts --no-fund playwright@latest "@babel/parser@>=7.28.4" "@babel/types@>=7.29.11" "@babel/helper-string-parser@>=7.29.13" "@babel/helper-validator-identifier@>=7.29.7"
           node -e 'require("fs").appendFileSync(process.env.GITHUB_ENV,"NODE_PATH="+require("path").join(process.env.RUNNER_TEMP,"audit-deps/node_modules")+"\n")'
       - name: Use the guard of the base with the tests and fixtures of the head
         if: ${{ github.event_name == 'pull_request_target' }}

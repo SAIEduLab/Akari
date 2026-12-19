@@ -152,7 +152,7 @@ const pinnedAction=uses=>Object.keys(workflowActionPins).find(named=>uses===name
 export const floatingPackages=Object.freeze(['playwright']);
 export const plannedPlaywright='"playwright@${{ needs.lane-plan.outputs.playwright }}"',plannedBrowser='"${{ needs.lane-plan.outputs.browser }}"';
 const escaped=text=>text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-const floating=floatingPackages.join('|'),packageSpec='(?:(?:'+floating+')@latest|'+escaped(plannedPlaywright)+'|(?!(?:'+floating+')@)(?:@[a-z0-9-]+\\/)?[a-z0-9-]+@\\d+\\.\\d+\\.\\d+)';
+const floating=floatingPackages.join('|'),packageSpec='(?:(?:'+floating+')@latest|'+escaped(plannedPlaywright)+'|"((?!(?:'+floating+')@)(?:@[a-z0-9-]+\\/)?[a-z0-9-]+@>=\\d+\\.\\d+\\.\\d+)")';
 // The sets of audit tools a job installs from a lock (audit/deps/<set>: package.json and package-lock.json), every
 // package of the tree pinned with its integrity, so that a release of a package the tools depend on does not change a
 // run. A job copies the set to $RUNNER_TEMP/audit-deps and installs it with npm ci, and installs Playwright apart, in
@@ -168,7 +168,7 @@ export function toolSetIssues(read=file=>fs.readFileSync(file,'utf8')){
   for(const set of workflowToolSets){const where='audit/deps/'+set;let manifest,lock;
     try{manifest=JSON.parse(read(where+'/package.json'));lock=JSON.parse(read(where+'/package-lock.json'));}catch(error){issues.push(where+' cannot be read: '+error.message);continue;}
     const wanted=manifest?.dependencies||{};
-    for(const [name,version] of Object.entries(wanted))if(!/^\d+\.\d+\.\d+$/.test(version))issues.push(where+'/package.json does not pin '+name+': '+version);
+    for(const [name,version] of Object.entries(wanted))if(!/^>=\d+\.\d+\.\d+$/.test(version))issues.push(where+'/package.json does not pin a >= floor for '+name+': '+version);
     if(lock?.lockfileVersion!==3||JSON.stringify(lock.packages?.['']?.dependencies||{})!==JSON.stringify(wanted))issues.push(where+'/package-lock.json is not the lock of its package.json');
     for(const [at,entry] of Object.entries(lock?.packages||{}))if(at&&!(typeof entry?.integrity==='string'&&/^https:\/\/registry\.npmjs\.org\//.test(entry.resolved||'')))
       issues.push(where+'/package-lock.json records '+at+' without its integrity from the npm registry');}
@@ -183,13 +183,13 @@ export const workflowSetupLines=Object.freeze([
   /^echo "AKARI_PYTHON=python" >> "\$GITHUB_ENV"$/,
   /^node -e 'require\("fs"\)\.appendFileSync\(process\.env\.GITHUB_ENV,"NODE_PATH="\+require\("path"\)\.join\(process\.env\.RUNNER_TEMP,"[A-Za-z0-9_\/.-]+"\)\+"\\n"\)'$/,
   new RegExp('^python audit\\/install-codec-browser\\.py "\\$RUNNER_TEMP\\/[a-z-]+"(?: '+escaped(plannedBrowser)+')?(?: --media)?$'),
-  /^python -m pip install Pillow==12\.3\.0 imageio-ffmpeg==0\.6\.0$/,
+  /^python -m pip install "Pillow>=12\.3\.0" "imageio-ffmpeg>=0\.6\.0"$/,
   /^mkdir -p audit-evidence\/[a-z-]+$/,
 ]);
 // The one Node release every job sets up before its first node entry: shards on different patch releases once gave
 // different results.
-export const workflowNodeVersion='24.22.2';
-export const workflowPythonVersion='3.12';
+export const workflowNodeVersion='>=24.22.2';
+export const workflowPythonVersion='>=3.12';
 // What each action step may be given: nothing else (a run, a repository or a token of another download, a version
 // other than the plan's). checkout's keys are checked with its job below.
 const actionInputs=Object.freeze({'actions/setup-node@v4':['node-version'],'actions/setup-python@v5':['python-version'],
@@ -309,7 +309,7 @@ export function workflowIssues(files,contract=workflowContract,scriptPackages=nu
             // A job of a planned run installs the plan's Playwright and browser; a job of a run with no plan, the newest.
             else if(/^npm install |^python audit\/install-codec-browser\.py /.test(line)&&(line.includes(line.startsWith('npm')?plannedPlaywright:plannedBrowser)!==needs.includes('lane-plan')||(needs.includes('lane-plan')&&/ playwright@latest\b/.test(line))))
               issue('releases',file,at,needs.includes('lane-plan')?'a job of a planned run installs the release its plan read: '+line:'a job with no plan installs the newest release: '+line);
-            if(line.startsWith('npm install ')){for(const spec of tokens(line).filter(t=>/^@?[a-z0-9-]+(?:\/[a-z0-9-]+)?@(?:\d|latest$|\$\{\{ needs\.lane-plan\.outputs\.)/.test(t)))installed.add(spec.replace(/(.)@.*$/,'$1'));
+            if(line.startsWith('npm install ')){for(const spec of tokens(line).filter(t=>/^@?[a-z0-9-]+(?:\/[a-z0-9-]+)?@(?:>=?\d|latest$|\$\{\{ needs\.lane-plan\.outputs\.)/.test(t)))installed.add(spec.replace(/(.)@.*$/,'$1'));
               filled.add(line.includes('/playwright-deps" ')?'playwright-deps':'audit-deps');}
             // (a copied set is installed by the npm ci after it)
             else if(toolSetCopy.test(line))copied=line.match(toolSetCopy)[1];

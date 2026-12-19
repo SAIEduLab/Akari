@@ -6,9 +6,9 @@
 
 ## 実行の入口
 
-- Node.js 24.22.2（workflowで固定）、実行のときにいちばん新しいPlaywrightと安定版（Stable）のChrome for Testing（`audit/install-codec-browser.py`）、必要なcodec依存を使う。PlaywrightとChromeの版は固定せず、各証拠が使った版を記録し、下限（`audit/lib/browser-environment.mjs`）より古い版を拒む。1回の実行では、計画のジョブ（`lane-plan`、`audit/lib/ci-lanes.mjs`）がその時のいちばん新しい版を一度だけ読み、すべてのレーンとまとめるジョブがその版を入れる（失敗したレーンだけをやり直しても同じ版になる）。CIはPlaywrightが持ってくるブラウザーを入れず、各レーンは入れたブラウザー（`AKARI_BROWSER` と `AKARI_CODEC_BROWSER`）がないと始まらない（`audit/run-ci-lane.mjs`）。
-- 文書の実リンクは `mdast-util-from-markdown@2.0.2`・`micromark@4.0.3` と `parse5@7.3.0` の構文木・ソース位置で検査する。配布準備コマンドもこの監査依存を使うため、既存の監査依存と同じ場所へインストールし、`NODE_PATH` に含める。文章、属性風の文字列、コード例をリンクとして置換しない。
-- 製品ソースのESLint（`product-source` の `SOURCE-LINT`）は `eslint@10.13.0`・`eslint-plugin-unicorn@79.0.0`・`eslint-plugin-sonarjs@4.2.2` を使う。既存の監査依存と同じ場所へインストールする（workflowで固定）。
+- Node.js 24.22.2以上（workflowでNode.js >=24.22.2を指定）、実行のときにいちばん新しいPlaywrightと安定版（Stable）のChrome for Testing（`audit/install-codec-browser.py`）、必要なcodec依存を使う。PlaywrightとChromeの版は固定せず、各証拠が使った版を記録し、下限（`audit/lib/browser-environment.mjs`）より古い版を拒む。1回の実行では、計画のジョブ（`lane-plan`、`audit/lib/ci-lanes.mjs`）がその時のいちばん新しい版を一度だけ読み、すべてのレーンとまとめるジョブがその版を入れる（失敗したレーンだけをやり直しても同じ版になる）。CIはPlaywrightが持ってくるブラウザーを入れず、各レーンは入れたブラウザー（`AKARI_BROWSER` と `AKARI_CODEC_BROWSER`）がないと始まらない（`audit/run-ci-lane.mjs`）。
+- 文書の実リンクは `mdast-util-from-markdown@>=2.0.2`・`micromark@>=4.0.3` と `parse5@>=7.3.0` の構文木・ソース位置で検査する。配布準備コマンドもこの監査依存を使うため、既存の監査依存と同じ場所へインストールし、`NODE_PATH` に含める。文章、属性風の文字列、コード例をリンクとして置換しない。
+- 製品ソースのESLint（`product-source` の `SOURCE-LINT`）は `eslint@>=10.13.0`・`eslint-plugin-unicorn@>=79.0.0`・`eslint-plugin-sonarjs@>=4.2.2` を使う。既存の監査依存と同じ場所へインストールする（workflowで下限バージョンを指定）。
 - node audit/run-local-gate.mjs "$AKARI_BROWSER" audit-evidence/local
 - node audit/browser/run-full-browser-audit.mjs --group all --evidence audit-evidence/browser
 - 公開ActionsのAkari audit / Akari fixed acceptanceで必要なsuiteを実行・集約する。現行の実行集合はgate-contractと各runner/validatorを正本とし、段階数をここへ手で複製しない。

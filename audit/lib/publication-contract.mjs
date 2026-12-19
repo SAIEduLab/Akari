@@ -58,7 +58,7 @@ export const productName = /Akari_?\d+_\d+_\d+\.html/g;
 export const languageName = /LANGUAGE_\d+_\d+_\d+\.md/g;
 export const versionNumber = /(?<![\d.])\d+\.\d+\.\d+(?!\d|\.\d)/g;
 // Pinned external tools are written as package@x.y.z or after the tool's name; those are not Akari releases.
-export const toolPrefix =/(?:@|\b(?:Playwright|jsdom|Chrome for Testing|Chrome|Chromium|Node\.js|Python)\s+)$/i;
+export const toolPrefix =/(?:@(?:>=)?|\b(?:Playwright|jsdom|Chrome for Testing|Chrome|Chromium|Node\.js|Python|ESLint)\s+(?:>=)?)$/i;
 
 export function releaseNameViolations(file, text, {productFile, productVersion}) {
   const violations = [];
