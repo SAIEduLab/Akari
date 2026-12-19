@@ -28,9 +28,13 @@ export function verifyFrozenInputs(){
   for(const r of plan.requirements){assert.ok(['EXISTING','GAP_FILLED','HUMAN_REQUIRED'].includes(r.classification));assert.ok(r.testIds.length&&r.job&&r.evidence&&r.verifier);}
   return {tasks:24,requirements:requirementIds.length,productSha256:sha(fs.readFileSync(currentProductFile()))};
 }
+const minNodeVersion=[24,22,2];
 export function verifyProvenance(p,expected=childUxProvenance(),platform=expected.platform){
   for(const key of ['repository','testedCommit','candidateCommit','run','attempt'])assert.equal(p?.[key],expected[key],'execution provenance '+key);
-  assert.equal(p.platform,platform);assert.equal(p.workingTreeDirty,expected.workingTreeDirty);assert.match(p.node,/^v24\./);
+  assert.equal(p.platform,platform);assert.equal(p.workingTreeDirty,expected.workingTreeDirty);
+  assert.equal(typeof p.node,'string');assert.match(p.node,/^v\d+\.\d+\.\d+$/);
+  const nodeParts=p.node.slice(1).split('.').map(Number),nodeDiff=nodeParts.findIndex((n,k)=>n!==minNodeVersion[k]);
+  assert.ok(nodeDiff<0||nodeParts[nodeDiff]>minNodeVersion[nodeDiff],'node '+p.node+' is older than v'+minNodeVersion.join('.'));
   assert.match(p.testedCommit,/^[a-f0-9]{40}$/);assert.match(p.candidateCommit,/^[a-f0-9]{40}$/);assert.match(p.attempt,/^[1-9]\d*$/);
   assert.ok(p.fontFiles.length);for(const f of p.fontFiles){assert.equal(typeof f.present,'boolean');if(f.present)assert.match(f.sha256,/^[a-f0-9]{64}$/);else assert.equal(f.sha256,null);}
   assert.equal(p.inputKind,'browser automation; composition events are synthetic; real OS IME is UNVERIFIED');
