@@ -86,7 +86,7 @@ const pin=named=>named.split('@')[0]+'@'+workflowActionPins[named]+' # '+named.s
 reject('workflow-set/unknown-file','workflow-set',/undeclared/,f=>({...f,'akari-extra.yml':f[guard]}));
 reject('workflow-set/missing-file','workflow-set',/missing/,f=>{const {[guard]:_,...rest}=f;return rest;});
 reject('yaml/anchor','yaml',/unsupported YAML construct/,f=>edit(f,audit,'permissions:\n  contents: read','permissions: &perm\n  contents: read'));
-reject('yaml/alias','yaml',/unsupported YAML construct/,f=>edit(f,guard,"node-version: '24.22.2'",'node-version: *version'));
+reject('yaml/alias','yaml',/unsupported YAML construct/,f=>edit(f,guard,"node-version: '>=24.22.2'",'node-version: *version'));
 reject('yaml/tab-indentation','yaml',/tab character/,f=>edit(f,guard,'    runs-on: windows-latest','\truns-on: windows-latest'));
 reject('yaml/flow-mapping','yaml',/unsupported YAML construct/,f=>edit(f,audit,'permissions:\n  contents: read','permissions: {contents: read}'));
 reject('yaml/folded-scalar','yaml',/literal block scalars/,f=>edit(f,audit,'      - run: |\n','      - run: >\n'));
@@ -119,7 +119,7 @@ reject('continue-on-error/job','continue-on-error',/job/,f=>edit(f,guard,'    ti
 reject('continue-on-error/step','continue-on-error',/step/,f=>edit(f,audit,gateStep,gateStep+'        continue-on-error: true\n'));
 reject('timeout/missing','timeout',any,f=>edit(f,guard,'    timeout-minutes: 360\n',''));
 reject('timeout/not-integer','timeout',any,f=>edit(f,guard,'    timeout-minutes: 360\n','    timeout-minutes: ${{ 10 }}\n'));
-reject('packages/not-installed','packages',/change-guard\.mjs may load @babel\/parser/,f=>edit(f,guard,'          npm install --prefix "$RUNNER_TEMP/audit-deps" --no-package-lock --no-audit --ignore-scripts --no-fund playwright@latest @babel/parser@7.28.4 @babel/types@7.29.11 @babel/helper-string-parser@7.29.13 @babel/helper-validator-identifier@7.29.7\n',''));
+reject('packages/not-installed','packages',/change-guard\.mjs may load @babel\/parser/,f=>edit(f,guard,'          npm install --prefix "$RUNNER_TEMP/audit-deps" --no-package-lock --no-audit --ignore-scripts --no-fund playwright@latest "@babel/parser@>=7.28.4" "@babel/types@>=7.29.11" "@babel/helper-string-parser@>=7.29.13" "@babel/helper-validator-identifier@>=7.29.7"\n',''));
 // A job that installs from a lock: the set copied is installed only by the npm ci after it, and NODE_PATH names the
 // folder of Playwright too.
 reject('packages/set-not-installed','packages',/may load .*this job does not install it before/,f=>edit(f,audit,'          npm ci --prefix "$RUNNER_TEMP/audit-deps" --no-audit --ignore-scripts --no-fund\n',''));
@@ -130,22 +130,23 @@ reject('packages/playwright-with-others','commands',/ad-hoc command: npm install
 {const read=file=>fs.readFileSync(file,'utf8');assert.deepEqual(toolSetIssues(read),[]);
   const changed=(file,change)=>toolSetIssues(name=>name===file?JSON.stringify(change(JSON.parse(read(name)))):read(name));
   const [set]=workflowToolSets,manifest='audit/deps/'+set+'/package.json',lock='audit/deps/'+set+'/package-lock.json';
-  assert.ok(changed(manifest,m=>{m.dependencies['@babel/parser']='^7.28.4';return m;}).some(i=>/does not pin @babel\/parser/.test(i)),'a range');
+  assert.ok(changed(manifest,m=>{m.dependencies['@babel/parser']='^7.28.4';return m;}).some(i=>/does not pin a >= floor for @babel\/parser/.test(i)),'a range');
+  assert.ok(changed(manifest,m=>{m.dependencies['@babel/parser']='7.28.4';return m;}).some(i=>/does not pin a >= floor for @babel\/parser/.test(i)),'an exact pin');
   assert.ok(changed(manifest,m=>{m.dependencies.extra='1.0.0';return m;}).some(i=>/is not the lock of its package\.json/.test(i)),'a package the lock does not have');
   assert.ok(changed(lock,l=>{const at=Object.keys(l.packages).find(k=>k);delete l.packages[at].integrity;return l;}).some(i=>/without its integrity/.test(i)),'no integrity');
   assert.ok(changed(lock,l=>{const at=Object.keys(l.packages).find(k=>k);l.packages[at].resolved='https://example.org/x.tgz';return l;}).some(i=>/from the npm registry/.test(i)),'another registry');
   pass('packages/tool-sets-locked');}
 // Playwright follows its newest release in every job; every other package stays pinned to one release.
-for(const [id,from,to] of [['packages/floating-pinned','playwright@latest @babel','playwright@1.65.0 @babel'],['packages/floating-tag','playwright@latest @babel','playwright@next @babel'],['packages/pinned-floats','playwright@latest @babel/parser@7.28.4','playwright@latest @babel/parser@latest']])
+for(const [id,from,to] of [['packages/floating-pinned','playwright@latest "@babel','playwright@1.65.0 "@babel'],['packages/floating-tag','playwright@latest "@babel','playwright@next "@babel'],['packages/pinned-floats','playwright@latest "@babel/parser@>=7.28.4"','playwright@latest @babel/parser@latest']])
   reject(id,'commands',/ad-hoc command: npm install/,f=>edit(f,guard,'--no-fund '+from,'--no-fund '+to));
 reject('packages/node-path-missing','packages',/change-guard\.mjs may load @babel\/parser.*NODE_PATH does not point/,f=>edit(f,guard,'"NODE_PATH="+require("path").join(process.env.RUNNER_TEMP,"audit-deps/node_modules")','"AKARI_BROWSER="+require("path").join(process.env.RUNNER_TEMP,"audit-deps/node_modules")'));
-// Every job runs the one Node release the contract names, set up before its first node entry.
-reject('node-version/other-release','node-version',/sets up Node 24\.22\.1; every job sets up Node 24\.22\.2/,f=>edit(f,guard,"node-version: '24.22.2'","node-version: '24.22.1'"));
-reject('node-version/not-set-up','node-version',/runs before the job sets up Node 24\.22\.2/,f=>edit(f,guard,"      - uses: "+pin('actions/setup-node@v4')+"\n        with:\n          node-version: '24.22.2'\n",''));
+// Every job declares the minimum Node release floor the contract names, set up before its first node entry.
+reject('node-version/other-release','node-version',/sets up Node >=24\.22\.1; every job sets up Node >=24\.22\.2/,f=>edit(f,guard,"node-version: '>=24.22.2'","node-version: '>=24.22.1'"));
+reject('node-version/not-set-up','node-version',/runs before the job sets up Node >=24\.22\.2/,f=>edit(f,guard,"      - uses: "+pin('actions/setup-node@v4')+"\n        with:\n          node-version: '>=24.22.2'\n",''));
 // An action step always runs (only an upload runs always()), and takes only the inputs its action is given here.
 reject('step-if/setup-skipped','step-if',/only an upload is always/,f=>edit(f,guard,"      - uses: "+pin('actions/setup-node@v4')+"\n","      - uses: "+pin('actions/setup-node@v4')+"\n        if: ${{ false }}\n"));
 reject('action-inputs/download-run','action-inputs',/download-artifact@v4 takes only pattern, path/,f=>edit(f,acceptance,'          path: audit-evidence/child-ux/downloaded\n','          path: audit-evidence/child-ux/downloaded\n          run-id: 1\n'));
-reject('python-version/other','python-version',/every job sets up Python 3\.12/,f=>edit(f,audit,"python-version: '3.12'","python-version: '3.8'"));
+reject('python-version/other','python-version',/every job sets up Python >=3\.12/,f=>edit(f,audit,"python-version: '>=3.12'","python-version: '>=3.8'"));
 reject('packages/child-not-installed','packages',/run-ci-lane\.mjs may load jsdom, and this job does not install it/,f=>edit(f,audit,'cp -r audit/deps/full','cp -r audit/deps/browser'));
 // The packages of a child node script count for the script that starts it; a launch of a script named only through
 // a variable needs its launching file declared.
@@ -187,7 +188,7 @@ reject('commands/ad-hoc-shell-check','commands',/ad-hoc command: test -f/,f=>edi
 reject('releases/lane-newest-playwright','releases',/a job of a planned run installs the release its plan read/,f=>edit(f,audit,'audit/deps/full "$RUNNER_TEMP/audit-deps"\n          npm ci --prefix "$RUNNER_TEMP/audit-deps" --no-audit --ignore-scripts --no-fund\n          npm install --prefix "$RUNNER_TEMP/playwright-deps" --no-package-lock --no-audit --ignore-scripts --no-fund "playwright@${{ needs.lane-plan.outputs.playwright }}"\n','audit/deps/full "$RUNNER_TEMP/audit-deps"\n          npm ci --prefix "$RUNNER_TEMP/audit-deps" --no-audit --ignore-scripts --no-fund\n          npm install --prefix "$RUNNER_TEMP/playwright-deps" --no-package-lock --no-audit --ignore-scripts --no-fund playwright@latest\n'));
 reject('releases/aggregate-newest-playwright','releases',/a job of a planned run installs the release its plan read/,f=>edit(f,audit,'audit/deps/browser "$RUNNER_TEMP/audit-deps"\n          npm ci --prefix "$RUNNER_TEMP/audit-deps" --no-audit --ignore-scripts --no-fund\n          npm install --prefix "$RUNNER_TEMP/playwright-deps" --no-package-lock --no-audit --ignore-scripts --no-fund "playwright@${{ needs.lane-plan.outputs.playwright }}"\n','audit/deps/browser "$RUNNER_TEMP/audit-deps"\n          npm ci --prefix "$RUNNER_TEMP/audit-deps" --no-audit --ignore-scripts --no-fund\n          npm install --prefix "$RUNNER_TEMP/playwright-deps" --no-package-lock --no-audit --ignore-scripts --no-fund playwright@latest\n'));
 reject('releases/lane-newest-browser','releases',/a job of a planned run installs the release its plan read: python/,f=>edit(f,audit,plannedCodec,plannedCodec.replace(' "${{ needs.lane-plan.outputs.browser }}"','')));
-reject('releases/unplanned-plan-release','releases',/a job with no plan installs the newest release/,f=>edit(f,guard,'--no-fund playwright@latest @babel','--no-fund "playwright@${{ needs.lane-plan.outputs.playwright }}" @babel'));
+reject('releases/unplanned-plan-release','releases',/a job with no plan installs the newest release/,f=>edit(f,guard,'--no-fund playwright@latest "@babel','--no-fund "playwright@${{ needs.lane-plan.outputs.playwright }}" "@babel'));
 // The plan reads the newest Stable Chrome for Testing and the newest Playwright once, and refuses an answer that names
 // no release.
 {const pages={[releaseSources.browser]:'153.0.8010.12\n',[releaseSources.playwright]:'{"name":"playwright","version":"1.63.0"}'};
@@ -199,10 +200,10 @@ reject('releases/plan-without-browser','jobs',/job outputs differ from the contr
 // The browser Playwright brings is never installed: a lane runs only on the browser the installer named.
 // An install that would run the packages' own scripts, or a Python package with no version, is not a setup line.
 reject('commands/npm-install-scripts','commands',/ad-hoc command: npm (?:install|ci)/,f=>edit(f,audit,'--ignore-scripts --no-fund','--no-fund'));
-reject('commands/pip-floating','commands',/ad-hoc command: python -m pip install Pillow imageio/,f=>edit(f,audit,'pip install Pillow==12.3.0','pip install Pillow'));
+reject('commands/pip-floating','commands',/ad-hoc command: python -m pip install Pillow imageio/,f=>edit(f,audit,'pip install "Pillow>=12.3.0" "imageio-ffmpeg>=0.6.0"','pip install Pillow imageio-ffmpeg'));
 // The functional browser is the one the lane installs (install-codec-browser.py): no setup line names another.
 reject('commands/browser-path-set','commands',/ad-hoc command: node -e/,f=>edit(f,audit,'"NODE_PATH="+["audit-deps","playwright-deps"].map(d=>require("path").join(process.env.RUNNER_TEMP,d,"node_modules")).join(require("path").delimiter)','"AKARI_BROWSER="+require("path").join(process.env.RUNNER_TEMP,"chrome/chrome")'));
-reject('commands/bundled-browser','commands',/ad-hoc command: "\$RUNNER_TEMP\/audit-deps\/node_modules\/\.bin\/playwright" install/,f=>edit(f,audit,'          python -m pip install Pillow','          "$RUNNER_TEMP/audit-deps/node_modules/.bin/playwright" install --no-shell chromium\n          python -m pip install Pillow'));
+reject('commands/bundled-browser','commands',/ad-hoc command: "\$RUNNER_TEMP\/audit-deps\/node_modules\/\.bin\/playwright" install/,f=>edit(f,audit,'          python -m pip install "Pillow','          "$RUNNER_TEMP/audit-deps/node_modules/.bin/playwright" install --no-shell chromium\n          python -m pip install "Pillow'));
 {
   const installed=process.execPath,other=path.resolve('audit/run-ci-lane.mjs');
   assert.equal(laneBrowser({AKARI_BROWSER:installed,AKARI_CODEC_BROWSER:installed}),installed);pass('lane-browser/installed');
@@ -218,7 +219,7 @@ reject('commands/reordered-entries','commands',/out of order/,f=>edit(f,audit,un
 reject('commands/duplicate-entry','commands',/repeated/,f=>edit(f,audit,gateStep,gateStep+gateStep));
 reject('step-condition/disabled-entry','step-condition',any,f=>edit(f,audit,gateStep,gateStep+'        if: ${{ false }}\n'));
 reject('step-env/entry-env-changed','step-env',/entry environment/,f=>edit(f,audit,'AKARI_NEEDS: ${{ toJSON(needs) }}',"AKARI_NEEDS: '{}'"));
-reject('step-env/undeclared','step-env',/undeclared/,f=>edit(f,guard,"        with:\n          node-version: '24.22.2'\n","        with:\n          node-version: '24.22.2'\n        env:\n          NODE_OPTIONS: --require ./preload.cjs\n"));
+reject('step-env/undeclared','step-env',/undeclared/,f=>edit(f,guard,"        with:\n          node-version: '>=24.22.2'\n","        with:\n          node-version: '>=24.22.2'\n        env:\n          NODE_OPTIONS: --require ./preload.cjs\n"));
 reject('step-keys/shell-override','step-keys',/not allowed/,f=>edit(f,audit,gateStep,gateStep+'        shell: python\n'));
 reject('actions/unknown-action','actions',/not allowed/,f=>edit(f,guard,'      - uses: '+pin('actions/setup-node@v4')+'\n','      - uses: someone/setup-node@main\n'));
 // A tag that names an allowed action is not enough (a tag can be moved), and a pinned commit counts only for its own
