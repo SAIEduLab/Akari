@@ -264,6 +264,7 @@
     "audit/suites/runCoreTests.js",
     "audit/suites/runDesignResizeTests.js",
     "audit/suites/runEditorCoreTests.js",
+    "audit/suites/runEditorCoreTests2.js",
     "audit/suites/runExtendedTests.js",
     "audit/suites/runLimitBoundaryTests.js",
     "audit/suites/runProductContractTests.js",
