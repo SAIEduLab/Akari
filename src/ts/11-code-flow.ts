@@ -86,7 +86,7 @@ export interface CodeFlowHost {
 export interface CodeFlowController {
   refresh(): void; syncScroll(): void; syncLevel(level: string, isMeijin: boolean): void;
   setFadeMode(mode: CodeFlowFadeMode, persist?: boolean): void; getFadeMode(): CodeFlowFadeMode;
-  setCardMode(on: boolean): void; isCardMode(): boolean;
+  setCardMode(on: boolean): void; isCardMode(): boolean; focusActiveCard(): boolean;
   openGateDrawer(lineNo?: number): boolean; closeGateDrawer(): void;
   scrollToAnchor(lineNo: number, options?: { readonly preferParent?: boolean; readonly viewportOffsetRatio?: number }): void;
   applyRuntimeTrace(trace: CodeFlowRuntimeTrace | null): void;
@@ -823,7 +823,7 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
   let runtimeTrace: CodeFlowRuntimeTrace = createEmptyCodeFlowTrace(), hasRuntimeTrace = false;
   let pulseLineNo: number | null = null, pulseTimer: ReturnType<typeof setTimeout> | 0 = 0, toastTimer: ReturnType<typeof setTimeout> | 0 = 0, traceRaf = 0;
   let gateModel: CodeFlowGateModel | null = null, gateOpen = false, gateOwnerKey = '', gateSourceRaw = '', moreMenuOpen = false;
-  let cardMirror: HTMLDivElement | null = null, destroyed = false;
+  let cardMirror: HTMLDivElement | null = null, destroyed = false, switchingSurface = false, refreshDuringSwitch = false;
 
   const composingCards = new Set<HTMLTextAreaElement>();
   const clearCardComposing = (target?: HTMLTextAreaElement) => {
@@ -1233,9 +1233,11 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
     if (restore) {
       const ta = codeFlowAsTextArea(cardSurface.querySelector(`textarea[data-card-index="${restore.cardIndex}"]`));
       if (ta) {
+        const start = clamp(restore.start, 0, ta.value.length), end = clamp(restore.end, 0, ta.value.length);
+        ta.setSelectionRange(start, end);
         ta.focus({ preventScroll: true });
-        ta.setSelectionRange(clamp(restore.start, 0, ta.value.length), clamp(restore.end, 0, ta.value.length));
-        if (restore.scroll) ta.scrollIntoView({ block: 'nearest' });
+        if (ta.isConnected && (ta.selectionStart !== start || ta.selectionEnd !== end)) ta.setSelectionRange(start, end);
+        if (restore.scroll && ta.isConnected) ta.scrollIntoView({ block: 'nearest' });
       }
     }
   };
@@ -1306,10 +1308,14 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
     row.append(controls, extraBar); updateExtras(); return row;
   };
   const positionGateDrawer = (lineNo: number) => {
-    const hostBox = codewin || shell, shellTop = codewin ? shell.offsetTop : 0;
-    const maxDrawerH = Math.min(260, Math.floor((window.innerHeight || 768) * 0.46));
+    const shellTop = codewin ? shell.offsetTop : 0;
+    const availTop = shellTop + 4;
+    const dockTop = codewin && dock.offsetTop > shellTop ? dock.offsetTop : shellTop + shell.clientHeight;
+    const availBottom = Math.max(availTop + 80, dockTop - 6);
+    const maxDrawerH = Math.min(260, Math.floor((window.innerHeight || 768) * 0.46), Math.max(80, availBottom - availTop));
+    gateDrawer.style.maxHeight = maxDrawerH + 'px';
     const drawerH = Math.min(gateDrawer.offsetHeight || maxDrawerH, maxDrawerH);
-    const maxTop = Math.max(8, hostBox.clientHeight - drawerH - 6);
+    const maxTop = Math.max(availTop, availBottom - drawerH);
     let desired = shellTop + 32;
     if (cardMode) {
       const cardEl = codeFlowAsElement(cardSurface.querySelector(`.code-card[data-line-no="${lineNo}"]`));
@@ -1318,7 +1324,7 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
       const metric = host.getLineLayout()?.lines[lineNo - 1];
       if (metric) desired = shellTop + metric.top + metric.height + (parseFloat(getComputedStyle(editor).paddingTop) || 12) - editor.scrollTop + 4;
     }
-    gateDrawer.style.top = clamp(desired, 8, maxTop) + 'px';
+    gateDrawer.style.top = clamp(desired, availTop, maxTop) + 'px';
   };
   const renderGateDrawer = () => {
     if (!gateOpen || !gateModel) { gateDrawer.hidden = true; return; }
@@ -1329,6 +1335,7 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
     gateDrawer.append(head);
     if (model.tooDeep || model.parseFailed) {
       gateDrawer.append(cfEl('p', 'code-gate-deep-note', model.tooDeep ? '条件が 3だん いじょう 重なって いるよ。コードの 文字で そのまま 直してね' : 'この 条件は うまく 読めないよ。コードの 文字で そのまま 直してね'));
+      positionGateDrawer(model.lineNo);
       return;
     }
 
@@ -1459,7 +1466,7 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
   };
 
   // Mode, Level, Anchor & Trace Control
-  const redrawActiveSurface = () => { if (cardMode) renderCards(); else renderTrack(); };
+  const redrawActiveSurface = () => { if (switchingSurface) { refreshDuringSwitch = true; return; } if (cardMode) renderCards(); else renderTrack(); };
   const setFadeMode = (mode: CodeFlowFadeMode, persist = true) => {
     fadeMode = mode;
     if (persist) userFadeByLevel.set(levelBucket(currentLevel, currentMeijin), mode);
@@ -1475,22 +1482,59 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
     recomputeModel(); if (gateOpen && isGateContextStale()) closeGateDrawer(false);
     syncBarAndDock(); redrawActiveSurface();
   };
+  const focusActiveCard = (): boolean => {
+    if (!cardMode || outline.overScaleLimit || !host.isCodeMode()) return false;
+    const idx = clamp(activeCardIndex, 0, Math.max(0, mapper.cardCount - 1));
+    let ta = codeFlowAsTextArea(cardSurface.querySelector(`textarea[data-card-index="${idx}"]`));
+    if (!ta) {
+      renderCards({ cardIndex: idx, bodyOffset: 0 });
+      ta = codeFlowAsTextArea(cardSurface.querySelector(`textarea[data-card-index="${idx}"]`));
+    }
+    if (!ta) return false;
+    ta.focus({ preventScroll: true });
+    return document.activeElement === ta;
+  };
   const setCardMode = (on: boolean) => {
     if (on && outline.overScaleLimit) { showToast('行が 多いので 行カードは お休み中だよ'); return; }
     if (on === cardMode) return;
-    closeGateDrawer(); selectionAnchorCard = null; selectionFocusCard = null;
+    closeGateDrawer(false); selectionAnchorCard = null; selectionFocusCard = null;
     if (on) {
       recomputeModel();
       const pt = mapper.toLocal(editor.selectionStart);
       activeCardIndex = pt.cardIndex; cardMode = true;
-      syncBarAndDock(); renderCards({ cardIndex: pt.cardIndex, bodyOffset: pt.bodyOffset });
+      refreshDuringSwitch = false; switchingSurface = true;
+      try {
+        renderCards({ cardIndex: pt.cardIndex, bodyOffset: pt.bodyOffset });
+        syncBarAndDock();
+        if (!cardSurface.contains(document.activeElement)) focusActiveCard();
+      } finally {
+        switchingSurface = false;
+      }
+      if (refreshDuringSwitch) {
+        refreshDuringSwitch = false;
+        const nextIdx = clamp(activeCardIndex, 0, Math.max(0, mapper.cardCount - 1));
+        renderCards({ cardIndex: nextIdx, bodyOffset: pt.bodyOffset });
+        syncBarAndDock();
+      }
     } else {
       clearCardComposing();
       const activeTa = codeFlowAsTextArea(cardSurface.querySelector(`textarea[data-card-index="${activeCardIndex}"]`));
       const g = mapper.bodyToGlobal(activeCardIndex, activeTa ? activeTa.selectionStart : 0);
-      cardMode = false; cardSurface.hidden = true;
-      syncBarAndDock(); renderTrack();
-      editor.focus({ preventScroll: true }); editor.setSelectionRange(g, g);
+      cardMode = false;
+      refreshDuringSwitch = false; switchingSurface = true;
+      try {
+        syncBarAndDock(); renderTrack();
+        editor.setSelectionRange(g, g);
+        editor.focus({ preventScroll: true });
+        if (editor.selectionStart !== g || editor.selectionEnd !== g) editor.setSelectionRange(g, g);
+        cardSurface.hidden = true;
+      } finally {
+        switchingSurface = false;
+      }
+      if (refreshDuringSwitch) {
+        refreshDuringSwitch = false;
+        syncBarAndDock(); renderTrack();
+      }
     }
   };
 
@@ -1791,7 +1835,7 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
   };
   return {
     refresh, syncScroll, syncLevel, setFadeMode, getFadeMode: () => effectiveFade(),
-    setCardMode, isCardMode: () => cardMode, openGateDrawer, closeGateDrawer: () => closeGateDrawer(true),
+    setCardMode, isCardMode: () => cardMode, focusActiveCard, openGateDrawer, closeGateDrawer: () => closeGateDrawer(true),
     scrollToAnchor, applyRuntimeTrace, getOutline: () => outline, destroy,
   };
 }

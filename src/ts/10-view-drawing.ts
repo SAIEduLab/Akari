@@ -76,7 +76,12 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
     });
     // The toggle comes a moment after the press: a menu drawn anew in between (and kept open) is not closed by the old one.
     viewCalls.listen(menu, 'toggle', () => {
-      if (!menu.open || !menu.isConnected) return;
+      if (!menu.isConnected) return;
+      if (!menu.open) {
+        viewCalls.placeNodeTools();
+        viewCalls.syncFlowSelection();
+        return;
+      }
       for (const other of viewVars.root.querySelectorAll<HTMLDetailsElement>('.blockui-actions[open]'))
         if (other !== menu) other.open = false;
       viewCalls.placeActions(menu, commands, { reveal: true });

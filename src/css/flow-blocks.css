@@ -7,9 +7,11 @@
 .blockui-world .blockui-container[data-flow-phase="tree"] {
   border-radius: 10px;
   color: #132638;
-  width: 100%;
   max-width: 100%;
   box-sizing: border-box;
+}
+.blockui-world .blockui-container[data-flow-phase="tree"]:has(> .blockui-node-content > .flow-branch-pair[data-flow-layout="lanes"]) {
+  width: 100%;
 }
 .blockui-world .blockui-container[data-flow-phase="ring"] > .blockui-shape,
 .blockui-world .blockui-container[data-flow-phase="tree"] > .blockui-shape {
@@ -38,6 +40,9 @@
 .blockui-world .blockui-container:is([data-flow-phase="ring"], [data-flow-phase="tree"]):has(+ .blockui-insertion + .blockui-statement.blockui-selected.blockui-tools-above),
 .blockui-world .blockui-container:is([data-flow-phase="ring"], [data-flow-phase="tree"]):has(+ .blockui-statement.blockui-selected.blockui-tools-above) {
   margin-bottom: var(--flow-tools-gap, 36px);
+}
+.blockui-world .blockui-statement.blockui-selected.blockui-tools-under {
+  margin-bottom: var(--flow-under-gap, 42px);
 }
 .blockui-world .blockui-container[data-flow-phase="tree"] {
   --blockui-fill: #fef8ec;

@@ -794,6 +794,10 @@ export function createBlockEditorView(options: BlockViewOptions) {
       if (menu) {
         menu.open = false;
         viewVars.openEditors.delete(menu.dataset.blockuiDisclosure);
+        if (menu.classList.contains('blockui-actions')) {
+          viewCalls.placeNodeTools();
+          viewCalls.syncFlowSelection();
+        }
         menu.querySelector('summary')?.focus();
         return;
       }

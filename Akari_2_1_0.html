@@ -6527,9 +6527,11 @@ body[data-meijin-level="on"] #sampleBtn { display:none !important; }
 .blockui-world .blockui-container[data-flow-phase="tree"] {
   border-radius: 10px;
   color: #132638;
-  width: 100%;
   max-width: 100%;
   box-sizing: border-box;
+}
+.blockui-world .blockui-container[data-flow-phase="tree"]:has(> .blockui-node-content > .flow-branch-pair[data-flow-layout="lanes"]) {
+  width: 100%;
 }
 .blockui-world .blockui-container[data-flow-phase="ring"] > .blockui-shape,
 .blockui-world .blockui-container[data-flow-phase="tree"] > .blockui-shape {
@@ -6558,6 +6560,9 @@ body[data-meijin-level="on"] #sampleBtn { display:none !important; }
 .blockui-world .blockui-container:is([data-flow-phase="ring"], [data-flow-phase="tree"]):has(+ .blockui-insertion + .blockui-statement.blockui-selected.blockui-tools-above),
 .blockui-world .blockui-container:is([data-flow-phase="ring"], [data-flow-phase="tree"]):has(+ .blockui-statement.blockui-selected.blockui-tools-above) {
   margin-bottom: var(--flow-tools-gap, 36px);
+}
+.blockui-world .blockui-statement.blockui-selected.blockui-tools-under {
+  margin-bottom: var(--flow-under-gap, 42px);
 }
 .blockui-world .blockui-container[data-flow-phase="tree"] {
   --blockui-fill: #fef8ec;
@@ -41317,6 +41322,10 @@ SOFTWARE.
         el.style.top = (parseFloat(cs.top) || 0) + (y - r.top) / viewVars.zoom + 'px';
       };
       for (const el of [head, slotHead]) if (el) { el.style.left = el.style.top = el.style.transform = el.style.maxWidth = ''; }
+      for (const stale of viewVars.world.querySelectorAll('.blockui-tools-under')) {
+        stale.classList.remove('blockui-tools-under');
+        stale.style.removeProperty('--flow-under-gap');
+      }
       box?.classList.remove('blockui-tools-above');
       const showsSlotHead = !!slotHead?.getClientRects().length,
         inline = !!editing && showsSlotHead && slot.contains(editing) && sizeEditingField(editing, slotHead.getBoundingClientRect().width);
@@ -41368,6 +41377,11 @@ SOFTWARE.
         const left = Math.max(room.left + 8, Math.min(above.left, room.left + viewVars.workspace.clientWidth - 8 - above.width));
         head.style.maxWidth = Math.max(120, room.left + viewVars.workspace.clientWidth - 8 - left) / viewVars.zoom + 'px';
         moveTo(head, left, under);
+        if (box.classList.contains('blockui-statement')) {
+          const hr = head.getBoundingClientRect();
+          box.style.setProperty('--flow-under-gap', Math.max(42, Math.ceil((hr.height + 8) / viewVars.zoom) + 4) + 'px');
+          box.classList.add('blockui-tools-under');
+        }
       };
       // The first of the places that covers nothing, else the one that covers the least.
       const bestOf = (spots, w, h, own) => {
@@ -45742,7 +45756,12 @@ SOFTWARE.
       });
       // The toggle comes a moment after the press: a menu drawn anew in between (and kept open) is not closed by the old one.
       viewCalls.listen(menu, 'toggle', () => {
-        if (!menu.open || !menu.isConnected) return;
+        if (!menu.isConnected) return;
+        if (!menu.open) {
+          viewCalls.placeNodeTools();
+          viewCalls.syncFlowSelection();
+          return;
+        }
         for (const other of viewVars.root.querySelectorAll('.blockui-actions[open]'))
           if (other !== menu) other.open = false;
         viewCalls.placeActions(menu, commands, { reveal: true });
@@ -47929,6 +47948,10 @@ SOFTWARE.
         if (menu) {
           menu.open = false;
           viewVars.openEditors.delete(menu.dataset.blockuiDisclosure);
+          if (menu.classList.contains('blockui-actions')) {
+            viewCalls.placeNodeTools();
+            viewCalls.syncFlowSelection();
+          }
           menu.querySelector('summary')?.focus();
           return;
         }
@@ -58553,7 +58576,7 @@ SOFTWARE.
     let runtimeTrace = createEmptyCodeFlowTrace(), hasRuntimeTrace = false;
     let pulseLineNo = null, pulseTimer = 0, toastTimer = 0, traceRaf = 0;
     let gateModel = null, gateOpen = false, gateOwnerKey = '', gateSourceRaw = '', moreMenuOpen = false;
-    let cardMirror = null, destroyed = false;
+    let cardMirror = null, destroyed = false, switchingSurface = false, refreshDuringSwitch = false;
 
     const composingCards = new Set();
     const clearCardComposing = (target) => {
@@ -58961,9 +58984,11 @@ SOFTWARE.
       if (restore) {
         const ta = codeFlowAsTextArea(cardSurface.querySelector(`textarea[data-card-index="${restore.cardIndex}"]`));
         if (ta) {
+          const start = clamp(restore.start, 0, ta.value.length), end = clamp(restore.end, 0, ta.value.length);
+          ta.setSelectionRange(start, end);
           ta.focus({ preventScroll: true });
-          ta.setSelectionRange(clamp(restore.start, 0, ta.value.length), clamp(restore.end, 0, ta.value.length));
-          if (restore.scroll) ta.scrollIntoView({ block: 'nearest' });
+          if (ta.isConnected && (ta.selectionStart !== start || ta.selectionEnd !== end)) ta.setSelectionRange(start, end);
+          if (restore.scroll && ta.isConnected) ta.scrollIntoView({ block: 'nearest' });
         }
       }
     };
@@ -59034,10 +59059,14 @@ SOFTWARE.
       row.append(controls, extraBar); updateExtras(); return row;
     };
     const positionGateDrawer = lineNo => {
-      const hostBox = codewin || shell, shellTop = codewin ? shell.offsetTop : 0;
-      const maxDrawerH = Math.min(260, Math.floor((window.innerHeight || 768) * 0.46));
+      const shellTop = codewin ? shell.offsetTop : 0;
+      const availTop = shellTop + 4;
+      const dockTop = codewin && dock.offsetTop > shellTop ? dock.offsetTop : shellTop + shell.clientHeight;
+      const availBottom = Math.max(availTop + 80, dockTop - 6);
+      const maxDrawerH = Math.min(260, Math.floor((window.innerHeight || 768) * 0.46), Math.max(80, availBottom - availTop));
+      gateDrawer.style.maxHeight = maxDrawerH + 'px';
       const drawerH = Math.min(gateDrawer.offsetHeight || maxDrawerH, maxDrawerH);
-      const maxTop = Math.max(8, hostBox.clientHeight - drawerH - 6);
+      const maxTop = Math.max(availTop, availBottom - drawerH);
       let desired = shellTop + 32;
       if (cardMode) {
         const cardEl = codeFlowAsElement(cardSurface.querySelector(`.code-card[data-line-no="${lineNo}"]`));
@@ -59046,7 +59075,7 @@ SOFTWARE.
         const metric = host.getLineLayout()?.lines[lineNo - 1];
         if (metric) desired = shellTop + metric.top + metric.height + (parseFloat(getComputedStyle(editor).paddingTop) || 12) - editor.scrollTop + 4;
       }
-      gateDrawer.style.top = clamp(desired, 8, maxTop) + 'px';
+      gateDrawer.style.top = clamp(desired, availTop, maxTop) + 'px';
     };
     const renderGateDrawer = () => {
       if (!gateOpen || !gateModel) { gateDrawer.hidden = true; return; }
@@ -59057,6 +59086,7 @@ SOFTWARE.
       gateDrawer.append(head);
       if (model.tooDeep || model.parseFailed) {
         gateDrawer.append(cfEl('p', 'code-gate-deep-note', model.tooDeep ? '条件が 3だん いじょう 重なって いるよ。コードの 文字で そのまま 直してね' : 'この 条件は うまく 読めないよ。コードの 文字で そのまま 直してね'));
+        positionGateDrawer(model.lineNo);
         return;
       }
 
@@ -59187,7 +59217,7 @@ SOFTWARE.
     };
 
     // Mode, Level, Anchor & Trace Control
-    const redrawActiveSurface = () => { if (cardMode) renderCards(); else renderTrack(); };
+    const redrawActiveSurface = () => { if (switchingSurface) { refreshDuringSwitch = true; return; } if (cardMode) renderCards(); else renderTrack(); };
     const setFadeMode = (mode, persist = true) => {
       fadeMode = mode;
       if (persist) userFadeByLevel.set(levelBucket(currentLevel, currentMeijin), mode);
@@ -59203,22 +59233,59 @@ SOFTWARE.
       recomputeModel(); if (gateOpen && isGateContextStale()) closeGateDrawer(false);
       syncBarAndDock(); redrawActiveSurface();
     };
+    const focusActiveCard = () => {
+      if (!cardMode || outline.overScaleLimit || !host.isCodeMode()) return false;
+      const idx = clamp(activeCardIndex, 0, Math.max(0, mapper.cardCount - 1));
+      let ta = codeFlowAsTextArea(cardSurface.querySelector(`textarea[data-card-index="${idx}"]`));
+      if (!ta) {
+        renderCards({ cardIndex: idx, bodyOffset: 0 });
+        ta = codeFlowAsTextArea(cardSurface.querySelector(`textarea[data-card-index="${idx}"]`));
+      }
+      if (!ta) return false;
+      ta.focus({ preventScroll: true });
+      return document.activeElement === ta;
+    };
     const setCardMode = on => {
       if (on && outline.overScaleLimit) { showToast('行が 多いので 行カードは お休み中だよ'); return; }
       if (on === cardMode) return;
-      closeGateDrawer(); selectionAnchorCard = null; selectionFocusCard = null;
+      closeGateDrawer(false); selectionAnchorCard = null; selectionFocusCard = null;
       if (on) {
         recomputeModel();
         const pt = mapper.toLocal(editor.selectionStart);
         activeCardIndex = pt.cardIndex; cardMode = true;
-        syncBarAndDock(); renderCards({ cardIndex: pt.cardIndex, bodyOffset: pt.bodyOffset });
+        refreshDuringSwitch = false; switchingSurface = true;
+        try {
+          renderCards({ cardIndex: pt.cardIndex, bodyOffset: pt.bodyOffset });
+          syncBarAndDock();
+          if (!cardSurface.contains(document.activeElement)) focusActiveCard();
+        } finally {
+          switchingSurface = false;
+        }
+        if (refreshDuringSwitch) {
+          refreshDuringSwitch = false;
+          const nextIdx = clamp(activeCardIndex, 0, Math.max(0, mapper.cardCount - 1));
+          renderCards({ cardIndex: nextIdx, bodyOffset: pt.bodyOffset });
+          syncBarAndDock();
+        }
       } else {
         clearCardComposing();
         const activeTa = codeFlowAsTextArea(cardSurface.querySelector(`textarea[data-card-index="${activeCardIndex}"]`));
         const g = mapper.bodyToGlobal(activeCardIndex, activeTa ? activeTa.selectionStart : 0);
-        cardMode = false; cardSurface.hidden = true;
-        syncBarAndDock(); renderTrack();
-        editor.focus({ preventScroll: true }); editor.setSelectionRange(g, g);
+        cardMode = false;
+        refreshDuringSwitch = false; switchingSurface = true;
+        try {
+          syncBarAndDock(); renderTrack();
+          editor.setSelectionRange(g, g);
+          editor.focus({ preventScroll: true });
+          if (editor.selectionStart !== g || editor.selectionEnd !== g) editor.setSelectionRange(g, g);
+          cardSurface.hidden = true;
+        } finally {
+          switchingSurface = false;
+        }
+        if (refreshDuringSwitch) {
+          refreshDuringSwitch = false;
+          syncBarAndDock(); renderTrack();
+        }
       }
     };
 
@@ -59519,7 +59586,7 @@ SOFTWARE.
     };
     return {
       refresh, syncScroll, syncLevel, setFadeMode, getFadeMode: () => effectiveFade(),
-      setCardMode, isCardMode: () => cardMode, openGateDrawer, closeGateDrawer: () => closeGateDrawer(true),
+      setCardMode, isCardMode: () => cardMode, focusActiveCard, openGateDrawer, closeGateDrawer: () => closeGateDrawer(true),
       scrollToAnchor, applyRuntimeTrace, getOutline: () => outline, destroy,
     };
   }
@@ -61375,17 +61442,26 @@ SOFTWARE.
         )
           return;
         const root = appCalls.$(binding.kind === 'draft' ? '#callableBlocks' : '#blockEditor');
+        const inCodeFlowChrome = !!event.target.closest('#codeFlowBar,#codeFlowDock,#codeFlowRail');
         if (
           root.contains(event.target) ||
           event.target === binding.textarea ||
           // The focus may go to the note's rewrites (Tab from the code): they decide the pending edit themselves.
           event.target.closest('#editorPending,#callablePending,#codeGateDrawer,#codeCardSurface') ||
-          event.target.matches('#callableName,#callableArgs,#callablePhrase')
+          event.target.matches('#callableName,#callableArgs,#callablePhrase') ||
+          (inCodeFlowChrome &&
+            binding.session?.pendingEdit?.kind === 'code' &&
+            !appVars.composingEditors.has(binding.textarea) &&
+            binding.textarea.value.replace(/\r\n?/g, '\n') === binding.session.pendingEdit.value)
         )
           return;
         if (!appCalls.flushActiveEditor()) {
+          if (inCodeFlowChrome) return;
           event.stopImmediatePropagation();
-          if (binding.session?.mode !== 'blocks') binding.textarea.focus({ preventScroll: true });
+          if (binding.session?.mode !== 'blocks') {
+            if (binding === appVars.mainEditor && appVars.codeFlow?.isCardMode()) appVars.codeFlow.focusActiveCard();
+            else binding.textarea.focus({ preventScroll: true });
+          }
         }
       },
       true,

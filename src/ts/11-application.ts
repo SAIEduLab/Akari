@@ -1876,17 +1876,26 @@ export function initApp() {
       )
         return;
       const root = appCalls.$(binding.kind === 'draft' ? '#callableBlocks' : '#blockEditor');
+      const inCodeFlowChrome = !!(event.target as Element).closest('#codeFlowBar,#codeFlowDock,#codeFlowRail');
       if (
         root.contains(event.target as Element) ||
         event.target === binding.textarea ||
         // The focus may go to the note's rewrites (Tab from the code): they decide the pending edit themselves.
         (event.target as Element).closest('#editorPending,#callablePending,#codeGateDrawer,#codeCardSurface') ||
-        (event.target as Element).matches('#callableName,#callableArgs,#callablePhrase')
+        (event.target as Element).matches('#callableName,#callableArgs,#callablePhrase') ||
+        (inCodeFlowChrome &&
+          binding.session?.pendingEdit?.kind === 'code' &&
+          !appVars.composingEditors.has(binding.textarea) &&
+          binding.textarea.value.replace(/\r\n?/g, '\n') === binding.session.pendingEdit.value)
       )
         return;
       if (!appCalls.flushActiveEditor()) {
+        if (inCodeFlowChrome) return;
         event.stopImmediatePropagation();
-        if (binding.session?.mode !== 'blocks') binding.textarea.focus({ preventScroll: true });
+        if (binding.session?.mode !== 'blocks') {
+          if (binding === appVars.mainEditor && appVars.codeFlow?.isCardMode()) appVars.codeFlow.focusActiveCard();
+          else binding.textarea.focus({ preventScroll: true });
+        }
       }
     },
     true,
