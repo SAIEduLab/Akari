@@ -59,6 +59,10 @@
     },
     {
       "name": "runEditorCoreTests",
+      "parts": [
+        "runEditorCoreTests",
+        "runEditorCoreTests2"
+      ],
       "ids": [
         "TEST-EDITOR workbench shape paths and viewport zoom are presentation only",
         "TEST-EDITOR display mode preference is shared across owners and survives syntax fallback",
