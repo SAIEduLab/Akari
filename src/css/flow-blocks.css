@@ -525,6 +525,16 @@ body.runtime .flow-answer-adapter {
   min-width: 36px;
   font-size: 11px;
 }
+@media (max-width: 760px) {
+  body[data-editor-mode="blocks"][data-workbench-wide="true"]:not(.runtime) .side,
+  body[data-ui-level="entry"][data-editor-mode="blocks"][data-workbench-wide="true"]:not(.runtime) .main > #designerWindow {
+    position: relative;
+    right: auto;
+    bottom: auto;
+    z-index: 4;
+    margin: 8px 10px 8px auto;
+  }
+}
 @media (max-width: 420px) {
   .flow-action-dock .flow-dock-secondary {
     display: none;
@@ -715,12 +725,33 @@ body.runtime .flow-answer-adapter {
   border: 1px dashed #5d7388;
 }
 
-/* Number line bar: hidden at rest, revealed ONLY when CompareExpression is selected or focused. */
+/* Number line bar: hidden at rest, floats below CompareExpression on select/focus with zero layout shift. */
 .blockui-world .blockui-node[data-flow-compare-op] > .blockui-node-content > .flow-number-line {
   display: none;
 }
 .blockui-world .blockui-node[data-flow-compare-op].blockui-selected > .blockui-node-content > .flow-number-line,
-.blockui-world .blockui-node[data-flow-compare-op]:focus-within > .blockui-node-content > .flow-number-line,
+.blockui-world .blockui-node[data-flow-compare-op]:focus-within > .blockui-node-content > .flow-number-line {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 2px);
+  z-index: 75;
+  width: max-content;
+  max-width: min(360px, 80vw);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1.5px solid #94520088;
+  border-radius: 7px;
+  background: #fffdf7;
+  color: #132638;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 4px 12px #102a4026;
+  pointer-events: none;
+}
 .flow-gate-numline-host > .flow-number-line {
   grid-column: 1 / -1;
   display: flex;

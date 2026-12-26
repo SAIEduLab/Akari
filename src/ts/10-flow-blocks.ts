@@ -89,8 +89,18 @@ interface FlowGateModel {
   fallbackText: string;
 }
 
+interface FlowDockRefs {
+  status: HTMLElement;
+  buttons: Map<string, HTMLButtonElement>;
+  menus: Map<string, HTMLButtonElement>;
+  menu: HTMLElement;
+  moreBtn: HTMLButtonElement;
+}
+
 const FLOW_SUBJECT_MARKS = new WeakMap<ViewVars, Map<string, FlowSubjectMark>>();
 const FLOW_GATE_MODELS = new WeakMap<ViewVars, FlowGateModel | null>();
+const FLOW_DOCK_REFS = new WeakMap<ViewVars, FlowDockRefs>();
+const FLOW_HAS_CLEARANCE = new WeakSet<ViewVars>();
 
 export function flowPhaseOf(kind: string): FlowPhase | null {
   if (FLOW_RING_KINDS.has(kind)) return 'ring';
@@ -616,7 +626,7 @@ export function createFlowBlocks(
     }
     if (actualDepth > 2 && schema.bodies.length > 0 && viewVars.doc.body?.dataset.uiLevel === 'advanced') {
       box.dataset.flowDeep = 'true';
-      content.append(viewCalls.E('p', 'flow-depth-hint', '「自分で作ったブロック」に まとめると 見やすいよ'));
+      content.append(viewCalls.E('p', 'flow-depth-hint', 'べつの ブロックに まとめると 見やすいよ'));
     }
     void main;
   }
@@ -868,10 +878,11 @@ export function createFlowBlocks(
 
   function closeDockMenu() {
     viewVars.flowDockMenuOpen = false;
-    const menu = viewVars.flowActionDock.querySelector<HTMLElement>('.flow-dock-more-menu');
-    const trigger = viewVars.flowActionDock.querySelector<HTMLButtonElement>('[data-flow-dock-action="more"]');
-    if (menu) menu.hidden = true;
-    trigger?.setAttribute('aria-expanded', 'false');
+    const refs = FLOW_DOCK_REFS.get(viewVars);
+    if (refs) {
+      refs.menu.hidden = true;
+      refs.moreBtn.setAttribute('aria-expanded', 'false');
+    }
   }
 
   function closeFlowGateDrawer() {
@@ -1155,7 +1166,13 @@ export function createFlowBlocks(
     viewVars.flowGateDrawer.hidden = true;
     viewVars.flowGateDrawer.setAttribute('role', 'region');
     viewVars.flowGateDrawer.setAttribute('aria-label', '関所：きまりを 組み立てる');
+    if (viewVars.options.readOnly) {
+      void viewRedraw;
+      return;
+    }
 
+    const buttons = new Map<string, HTMLButtonElement>();
+    const menus = new Map<string, HTMLButtonElement>();
     const status = viewCalls.E('span', 'flow-dock-status', '選択: なし');
     const makeDockBtn = (label: string, actionKey: string, aria: string, fn: () => void, extraClass = '') => {
       const b = viewCalls.button(label, 'flow-dock-' + actionKey, () => {
@@ -1164,6 +1181,7 @@ export function createFlowBlocks(
       }, { 'aria-label': aria, 'data-flow-dock-action': actionKey });
       b.classList.add('flow-dock-btn');
       if (extraClass) b.classList.add(extraClass);
+      buttons.set(actionKey, b);
       return b;
     };
 
@@ -1188,6 +1206,7 @@ export function createFlowBlocks(
       'data-flow-dock-action': 'more',
     });
     moreBtn.classList.add('flow-dock-btn');
+    buttons.set('more', moreBtn);
 
     const menuItems: [string, string, () => void][] = [
       ['くり返しで 包む（3回）', 'wrap-repeat', () => dockWrapWith('RepeatCount')],
@@ -1211,8 +1230,10 @@ export function createFlowBlocks(
         fn();
       }, { role: 'menuitem', 'data-flow-dock-menu': key });
       item.classList.add('flow-dock-menu-item');
+      menus.set(key, item);
       menu.append(item);
     }
+    FLOW_DOCK_REFS.set(viewVars, { status, buttons, menus, menu, moreBtn });
     moreWrap.append(moreBtn, menu);
     viewVars.flowActionDock.append(status, btnOutdent, btnIndent, btnUp, btnDown, btnWrap, btnGate, moreWrap);
     viewVars.root.insertBefore(viewVars.flowGateDrawer, viewVars.promptArea);
@@ -1225,15 +1246,14 @@ export function createFlowBlocks(
       viewVars.flowActionDock.hidden = true;
       return;
     }
+    const refs = FLOW_DOCK_REFS.get(viewVars);
+    if (!refs) return;
     viewVars.flowActionDock.hidden = false;
     const locked = viewVars.isLocked();
     const info = selectedStatementInfo();
     const gateTarget = conditionTargetForSelection();
-    const status = viewVars.flowActionDock.querySelector<HTMLElement>('.flow-dock-status');
     const selectedSchema = info ? viewCalls.schemaOf(info.node) : null;
-    if (status) {
-      status.textContent = selectedSchema ? '選択: ' + selectedSchema.label : '選択: なし';
-    }
+    refs.status.textContent = selectedSchema ? '選択: ' + selectedSchema.label : '選択: なし';
     const siblings = info?.body && info.parentId ? viewVars.index.get(info.parentId)?.node.bodies[info.body] || [] : [];
     const canOutdent = !locked && !!info && !!outdentTargetFor(info);
     const canIndent = !locked && !!info && !!indentTargetFor(info);
@@ -1244,7 +1264,7 @@ export function createFlowBlocks(
     const canGate = !locked && !!gateTarget;
 
     const setBtn = (actionKey: string, enabled: boolean, label?: string) => {
-      const b = viewVars.flowActionDock.querySelector<HTMLButtonElement>('[data-flow-dock-action="' + actionKey + '"]');
+      const b = refs.buttons.get(actionKey);
       if (!b) return;
       b.disabled = !enabled;
       if (label !== undefined) b.textContent = label;
@@ -1257,11 +1277,10 @@ export function createFlowBlocks(
     setBtn('gate', canGate);
     setBtn('more', !locked && (!!info || !!gateTarget));
 
-    const gateBtn = viewVars.flowActionDock.querySelector<HTMLButtonElement>('[data-flow-dock-action="gate"]');
-    gateBtn?.setAttribute('aria-expanded', String(!viewVars.flowGateDrawer.hidden && !!viewVars.flowGateNodeId));
+    refs.buttons.get('gate')?.setAttribute('aria-expanded', String(!viewVars.flowGateDrawer.hidden && !!viewVars.flowGateNodeId));
 
     const setMenu = (key: string, enabled: boolean) => {
-      const b = viewVars.flowActionDock.querySelector<HTMLButtonElement>('[data-flow-dock-menu="' + key + '"]');
+      const b = refs.menus.get(key);
       if (b) b.disabled = !enabled;
     };
     setMenu('wrap-repeat', !locked && !!info);
@@ -1271,15 +1290,19 @@ export function createFlowBlocks(
     setMenu('duplicate', !locked && !!info);
     setMenu('remove', !locked && !!info);
     if (viewVars.flowGateNodeId && !viewVars.index.has(viewVars.flowGateNodeId)) closeFlowGateDrawer();
-    scheduleToolsClearance();
+    if (viewVars.selected || FLOW_HAS_CLEARANCE.has(viewVars)) scheduleToolsClearance();
   }
 
   function syncFlowToolsClearance() {
     if (viewVars.destroyed) return;
-    for (const prev of viewVars.world.querySelectorAll<HTMLElement>('[data-flow-tools-clearance="true"]')) {
-      prev.style.removeProperty('--flow-tools-gap');
-      delete prev.dataset.flowToolsClearance;
+    if (FLOW_HAS_CLEARANCE.has(viewVars)) {
+      for (const prev of viewVars.world.querySelectorAll<HTMLElement>('[data-flow-tools-clearance="true"]')) {
+        prev.style.removeProperty('--flow-tools-gap');
+        delete prev.dataset.flowToolsClearance;
+      }
+      FLOW_HAS_CLEARANCE.delete(viewVars);
     }
+    if (!viewVars.selected) return;
     const selectedBox = viewVars.world.querySelector<HTMLElement>('.blockui-statement.blockui-selected.blockui-tools-above');
     if (!selectedBox) return;
     const head = selectedBox.querySelector<HTMLElement>(':scope > .blockui-node-head');
@@ -1294,6 +1317,7 @@ export function createFlowBlocks(
     const prevEl = prev as HTMLElement;
     prevEl.style.setProperty('--flow-tools-gap', Math.max(36, needed) + 'px');
     prevEl.dataset.flowToolsClearance = 'true';
+    FLOW_HAS_CLEARANCE.add(viewVars);
   }
 
   function scheduleToolsClearance() {
@@ -1352,7 +1376,7 @@ export function createFlowBlocks(
       const active = viewVars.world.querySelector<HTMLElement>('.blockui-node[data-flow-bead="true"], .blockui-node.blockui-current');
       keepFlowHorizontalOrigin(active);
     }
-    scheduleToolsClearance();
+    if (viewVars.selected || FLOW_HAS_CLEARANCE.has(viewVars)) scheduleToolsClearance();
   }
 
   function syncFlowAfterRender() {
@@ -1445,7 +1469,12 @@ export function createFlowBlocks(
   }
 
   function applyFlowTrace(trace: BlockFlowTrace | null) {
+    const wasActive = !!viewVars.flowTrace?.active;
     const normalized = normalizeFlowTrace(trace);
+    if (!normalized.active && !wasActive) {
+      if (viewVars.root.dataset.flowTracing !== 'false') viewVars.root.dataset.flowTracing = 'false';
+      return;
+    }
     viewVars.flowTrace = normalized.active ? normalized : null;
     viewVars.root.dataset.flowTracing = normalized.active ? 'true' : 'false';
     clearFlowTraceDom();
@@ -1622,6 +1651,8 @@ export function createFlowBlocks(
     viewVars.flowActorColors.clear();
     FLOW_SUBJECT_MARKS.delete(viewVars);
     FLOW_GATE_MODELS.delete(viewVars);
+    FLOW_DOCK_REFS.delete(viewVars);
+    FLOW_HAS_CLEARANCE.delete(viewVars);
   }
 
   Object.assign(viewCalls, {

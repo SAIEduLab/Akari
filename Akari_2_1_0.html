@@ -7045,6 +7045,16 @@ body.runtime .flow-answer-adapter {
   min-width: 36px;
   font-size: 11px;
 }
+@media (max-width: 760px) {
+  body[data-editor-mode="blocks"][data-workbench-wide="true"]:not(.runtime) .side,
+  body[data-ui-level="entry"][data-editor-mode="blocks"][data-workbench-wide="true"]:not(.runtime) .main > #designerWindow {
+    position: relative;
+    right: auto;
+    bottom: auto;
+    z-index: 4;
+    margin: 8px 10px 8px auto;
+  }
+}
 @media (max-width: 420px) {
   .flow-action-dock .flow-dock-secondary {
     display: none;
@@ -7235,12 +7245,33 @@ body.runtime .flow-answer-adapter {
   border: 1px dashed #5d7388;
 }
 
-/* Number line bar: hidden at rest, revealed ONLY when CompareExpression is selected or focused. */
+/* Number line bar: hidden at rest, floats below CompareExpression on select/focus with zero layout shift. */
 .blockui-world .blockui-node[data-flow-compare-op] > .blockui-node-content > .flow-number-line {
   display: none;
 }
 .blockui-world .blockui-node[data-flow-compare-op].blockui-selected > .blockui-node-content > .flow-number-line,
-.blockui-world .blockui-node[data-flow-compare-op]:focus-within > .blockui-node-content > .flow-number-line,
+.blockui-world .blockui-node[data-flow-compare-op]:focus-within > .blockui-node-content > .flow-number-line {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 2px);
+  z-index: 75;
+  width: max-content;
+  max-width: min(360px, 80vw);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1.5px solid #94520088;
+  border-radius: 7px;
+  background: #fffdf7;
+  color: #132638;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 4px 12px #102a4026;
+  pointer-events: none;
+}
 .flow-gate-numline-host > .flow-number-line {
   grid-column: 1 / -1;
   display: flex;
@@ -44067,8 +44098,11 @@ SOFTWARE.
   });
 
 
+
   const FLOW_SUBJECT_MARKS = new WeakMap();
   const FLOW_GATE_MODELS = new WeakMap();
+  const FLOW_DOCK_REFS = new WeakMap();
+  const FLOW_HAS_CLEARANCE = new WeakSet();
 
   function flowPhaseOf(kind) {
     if (FLOW_RING_KINDS.has(kind)) return 'ring';
@@ -44594,7 +44628,7 @@ SOFTWARE.
       }
       if (actualDepth > 2 && schema.bodies.length > 0 && viewVars.doc.body?.dataset.uiLevel === 'advanced') {
         box.dataset.flowDeep = 'true';
-        content.append(viewCalls.E('p', 'flow-depth-hint', '「自分で作ったブロック」に まとめると 見やすいよ'));
+        content.append(viewCalls.E('p', 'flow-depth-hint', 'べつの ブロックに まとめると 見やすいよ'));
       }
       void main;
     }
@@ -44846,10 +44880,11 @@ SOFTWARE.
 
     function closeDockMenu() {
       viewVars.flowDockMenuOpen = false;
-      const menu = viewVars.flowActionDock.querySelector('.flow-dock-more-menu');
-      const trigger = viewVars.flowActionDock.querySelector('[data-flow-dock-action="more"]');
-      if (menu) menu.hidden = true;
-      trigger?.setAttribute('aria-expanded', 'false');
+      const refs = FLOW_DOCK_REFS.get(viewVars);
+      if (refs) {
+        refs.menu.hidden = true;
+        refs.moreBtn.setAttribute('aria-expanded', 'false');
+      }
     }
 
     function closeFlowGateDrawer() {
@@ -45133,7 +45168,13 @@ SOFTWARE.
       viewVars.flowGateDrawer.hidden = true;
       viewVars.flowGateDrawer.setAttribute('role', 'region');
       viewVars.flowGateDrawer.setAttribute('aria-label', '関所：きまりを 組み立てる');
+      if (viewVars.options.readOnly) {
+        void viewRedraw;
+        return;
+      }
 
+      const buttons = new Map();
+      const menus = new Map();
       const status = viewCalls.E('span', 'flow-dock-status', '選択: なし');
       const makeDockBtn = (label, actionKey, aria, fn, extraClass = '') => {
         const b = viewCalls.button(label, 'flow-dock-' + actionKey, () => {
@@ -45142,6 +45183,7 @@ SOFTWARE.
         }, { 'aria-label': aria, 'data-flow-dock-action': actionKey });
         b.classList.add('flow-dock-btn');
         if (extraClass) b.classList.add(extraClass);
+        buttons.set(actionKey, b);
         return b;
       };
 
@@ -45166,6 +45208,7 @@ SOFTWARE.
         'data-flow-dock-action': 'more',
       });
       moreBtn.classList.add('flow-dock-btn');
+      buttons.set('more', moreBtn);
 
       const menuItems = [
         ['くり返しで 包む（3回）', 'wrap-repeat', () => dockWrapWith('RepeatCount')],
@@ -45189,8 +45232,10 @@ SOFTWARE.
           fn();
         }, { role: 'menuitem', 'data-flow-dock-menu': key });
         item.classList.add('flow-dock-menu-item');
+        menus.set(key, item);
         menu.append(item);
       }
+      FLOW_DOCK_REFS.set(viewVars, { status, buttons, menus, menu, moreBtn });
       moreWrap.append(moreBtn, menu);
       viewVars.flowActionDock.append(status, btnOutdent, btnIndent, btnUp, btnDown, btnWrap, btnGate, moreWrap);
       viewVars.root.insertBefore(viewVars.flowGateDrawer, viewVars.promptArea);
@@ -45203,15 +45248,14 @@ SOFTWARE.
         viewVars.flowActionDock.hidden = true;
         return;
       }
+      const refs = FLOW_DOCK_REFS.get(viewVars);
+      if (!refs) return;
       viewVars.flowActionDock.hidden = false;
       const locked = viewVars.isLocked();
       const info = selectedStatementInfo();
       const gateTarget = conditionTargetForSelection();
-      const status = viewVars.flowActionDock.querySelector('.flow-dock-status');
       const selectedSchema = info ? viewCalls.schemaOf(info.node) : null;
-      if (status) {
-        status.textContent = selectedSchema ? '選択: ' + selectedSchema.label : '選択: なし';
-      }
+      refs.status.textContent = selectedSchema ? '選択: ' + selectedSchema.label : '選択: なし';
       const siblings = info?.body && info.parentId ? viewVars.index.get(info.parentId)?.node.bodies[info.body] || [] : [];
       const canOutdent = !locked && !!info && !!outdentTargetFor(info);
       const canIndent = !locked && !!info && !!indentTargetFor(info);
@@ -45222,7 +45266,7 @@ SOFTWARE.
       const canGate = !locked && !!gateTarget;
 
       const setBtn = (actionKey, enabled, label) => {
-        const b = viewVars.flowActionDock.querySelector('[data-flow-dock-action="' + actionKey + '"]');
+        const b = refs.buttons.get(actionKey);
         if (!b) return;
         b.disabled = !enabled;
         if (label !== undefined) b.textContent = label;
@@ -45235,11 +45279,10 @@ SOFTWARE.
       setBtn('gate', canGate);
       setBtn('more', !locked && (!!info || !!gateTarget));
 
-      const gateBtn = viewVars.flowActionDock.querySelector('[data-flow-dock-action="gate"]');
-      gateBtn?.setAttribute('aria-expanded', String(!viewVars.flowGateDrawer.hidden && !!viewVars.flowGateNodeId));
+      refs.buttons.get('gate')?.setAttribute('aria-expanded', String(!viewVars.flowGateDrawer.hidden && !!viewVars.flowGateNodeId));
 
       const setMenu = (key, enabled) => {
-        const b = viewVars.flowActionDock.querySelector('[data-flow-dock-menu="' + key + '"]');
+        const b = refs.menus.get(key);
         if (b) b.disabled = !enabled;
       };
       setMenu('wrap-repeat', !locked && !!info);
@@ -45249,15 +45292,19 @@ SOFTWARE.
       setMenu('duplicate', !locked && !!info);
       setMenu('remove', !locked && !!info);
       if (viewVars.flowGateNodeId && !viewVars.index.has(viewVars.flowGateNodeId)) closeFlowGateDrawer();
-      scheduleToolsClearance();
+      if (viewVars.selected || FLOW_HAS_CLEARANCE.has(viewVars)) scheduleToolsClearance();
     }
 
     function syncFlowToolsClearance() {
       if (viewVars.destroyed) return;
-      for (const prev of viewVars.world.querySelectorAll('[data-flow-tools-clearance="true"]')) {
-        prev.style.removeProperty('--flow-tools-gap');
-        delete prev.dataset.flowToolsClearance;
+      if (FLOW_HAS_CLEARANCE.has(viewVars)) {
+        for (const prev of viewVars.world.querySelectorAll('[data-flow-tools-clearance="true"]')) {
+          prev.style.removeProperty('--flow-tools-gap');
+          delete prev.dataset.flowToolsClearance;
+        }
+        FLOW_HAS_CLEARANCE.delete(viewVars);
       }
+      if (!viewVars.selected) return;
       const selectedBox = viewVars.world.querySelector('.blockui-statement.blockui-selected.blockui-tools-above');
       if (!selectedBox) return;
       const head = selectedBox.querySelector(':scope > .blockui-node-head');
@@ -45272,6 +45319,7 @@ SOFTWARE.
       const prevEl = prev;
       prevEl.style.setProperty('--flow-tools-gap', Math.max(36, needed) + 'px');
       prevEl.dataset.flowToolsClearance = 'true';
+      FLOW_HAS_CLEARANCE.add(viewVars);
     }
 
     function scheduleToolsClearance() {
@@ -45330,7 +45378,7 @@ SOFTWARE.
         const active = viewVars.world.querySelector('.blockui-node[data-flow-bead="true"], .blockui-node.blockui-current');
         keepFlowHorizontalOrigin(active);
       }
-      scheduleToolsClearance();
+      if (viewVars.selected || FLOW_HAS_CLEARANCE.has(viewVars)) scheduleToolsClearance();
     }
 
     function syncFlowAfterRender() {
@@ -45423,7 +45471,12 @@ SOFTWARE.
     }
 
     function applyFlowTrace(trace) {
+      const wasActive = !!viewVars.flowTrace?.active;
       const normalized = normalizeFlowTrace(trace);
+      if (!normalized.active && !wasActive) {
+        if (viewVars.root.dataset.flowTracing !== 'false') viewVars.root.dataset.flowTracing = 'false';
+        return;
+      }
       viewVars.flowTrace = normalized.active ? normalized : null;
       viewVars.root.dataset.flowTracing = normalized.active ? 'true' : 'false';
       clearFlowTraceDom();
@@ -45600,6 +45653,8 @@ SOFTWARE.
       viewVars.flowActorColors.clear();
       FLOW_SUBJECT_MARKS.delete(viewVars);
       FLOW_GATE_MODELS.delete(viewVars);
+      FLOW_DOCK_REFS.delete(viewVars);
+      FLOW_HAS_CLEARANCE.delete(viewVars);
     }
 
     Object.assign(viewCalls, {
@@ -52155,6 +52210,7 @@ SOFTWARE.
 
 
 
+  const EMPTY_VARS = [];
   const SNAP_LIMIT = 200;
   const INPUT_LOG_LIMIT = 100;
   const RANDOM_LOG_LIMIT = 200;
@@ -52229,13 +52285,14 @@ SOFTWARE.
   }
 
   function captureVarsSnapshot(runtime, task) {
-    if (!runtime) return [];
+    if (!runtime) return EMPTY_VARS;
+    const actor = task ? runtime.actor(task.subject?.runtimeId || task.runtimeId) : null;
+    if (runtime.projectVars.size === 0 && (!actor || actor.vars.size === 0)) return EMPTY_VARS;
     const out = [];
     for (const [varName, val] of runtime.projectVars) {
       if (out.length >= 10) break;
       out.push({ name: varName, value: formatScalarValue(val) });
     }
-    const actor = task ? runtime.actor(task.subject?.runtimeId || task.runtimeId) : null;
     if (actor) {
       for (const [varName, val] of actor.vars) {
         if (out.length >= 12) break;
@@ -52564,7 +52621,6 @@ SOFTWARE.
     // Tier 1 state (O(1) telemetry & clone pinning)
     const taskLanes = new Map();
     const baseCloneCounts = new Map();
-    const distinctScriptKeys = new Set();
     const branchOccurrences = new Map();
     const laneOrder = [];
     let pinnedTaskId = null;
@@ -52640,6 +52696,33 @@ SOFTWARE.
     let varSummaryEl = null;
     let varBodyEl = null;
     let mounted = false;
+    let cachedTargets = null;
+    let hasActiveHighlight = false;
+    let miniVersion = 0;
+    let scrubVersion = 0;
+    let predictVersion = 0;
+    let varVersion = 0;
+    let renderedSplitVisible = false;
+    let renderedSplitMode = false;
+    let renderedStripShown = false;
+    let renderedStripText = '';
+    let renderedPanelVisible = false;
+    let renderedMiniShown = false;
+    let renderedMiniVersion = -1;
+    let renderedMiniCollapsed = false;
+    let renderedSheetOpen = false;
+    let renderedPinnedId = null;
+    let renderedScrubVersion = -1;
+    let renderedPredictVersion = -1;
+    let renderedPredictPaused = false;
+    let renderedWhatIfShown = false;
+    let renderedWhatIfBranch = null;
+    let renderedWhatIfResult = null;
+    let renderedVarShown = false;
+    let renderedVarVersion = -1;
+    let renderedVarTableVersion = -1;
+
+    const isRunActiveState = state => state === 'PREPARING' || state === 'RUNNING' || state === 'PAUSED';
 
     const makeEl = (tag, cls, text, id) => {
       const node = document.createElement(tag);
@@ -52674,7 +52757,6 @@ SOFTWARE.
       let lane = taskLanes.get(task.taskId);
       if (lane) return lane;
       const baseKey = task.scriptId || `${task.targetId}:${task.eventType}`;
-      distinctScriptKeys.add(baseKey);
       const cloneIndex = (baseCloneCounts.get(baseKey) || 0) + 1;
       baseCloneCounts.set(baseKey, cloneIndex);
       lane = {
@@ -52686,6 +52768,7 @@ SOFTWARE.
       taskLanes.set(task.taskId, lane);
       laneOrder.push(task.taskId);
       if (!pinnedTaskId) pinnedTaskId = task.taskId;
+      miniVersion++;
       return lane;
     };
 
@@ -52693,6 +52776,7 @@ SOFTWARE.
       lane.samples[lane.sampleHead] = code;
       lane.sampleHead = (lane.sampleHead + 1) % LANE_SAMPLES;
       lane.lastAtMs = currentRunNow();
+      miniVersion++;
     };
 
     const activePinnedId = () => {
@@ -52724,6 +52808,7 @@ SOFTWARE.
       snapRing[snapHead] = snap;
       snapHead = (snapHead + 1) % SNAP_LIMIT;
       if (snapCount < SNAP_LIMIT) snapCount++;
+      scrubVersion++;
     };
 
     const snapshotAt = index => {
@@ -52757,13 +52842,20 @@ SOFTWARE.
       };
     };
 
+    const cancelPendingFlush = () => {
+      if (throttleTimer !== null) { clearTimeout(throttleTimer); throttleTimer = null; }
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = null; }
+    };
+
     const markDirty = (immediate = false) => {
       dirty = true;
       if (!hasDom) return;
-      if (immediate || host.getAppState() === 'PAUSED') { flushDom(); return; }
+      const state = host.getAppState();
+      if (!mounted && !isRunActiveState(state)) { dirty = false; return; }
+      if (immediate || state === 'PAUSED') { flushDom(); return; }
       if (rafId !== null || throttleTimer !== null) return;
       const wait = FLUSH_INTERVAL_MS - (Date.now() - lastFlushMs);
-      if (wait > 0 && host.getAppState() === 'RUNNING') {
+      if (wait > 0 && state === 'RUNNING') {
         throttleTimer = setTimeout(() => { throttleTimer = null; if (dirty) markDirty(false); }, wait);
         return;
       }
@@ -52772,24 +52864,39 @@ SOFTWARE.
       } else flushDom();
     };
 
-    const mountTargets = () => ({
-      monitorWindow: activeHost.mounts.monitorWindow ?? (hasDom ? document.querySelector('.monitor-window') : null),
-      runStrip: activeHost.mounts.runStrip ?? (hasDom ? document.getElementById('runStrip') : null),
-      debugbar: activeHost.mounts.debugbar ?? (hasDom ? document.querySelector('.debugbar') : null),
-      codewin: activeHost.mounts.codewin ?? (hasDom ? document.querySelector('.codewin') : null),
-    });
+    const resolveMountTargets = () => {
+      if (cachedTargets) return cachedTargets;
+      const monitorWindow = activeHost.mounts.monitorWindow ?? (hasDom ? document.querySelector('.monitor-window') : null);
+      const runStrip = activeHost.mounts.runStrip ?? (hasDom ? document.getElementById('runStrip') : null);
+      const debugbar = activeHost.mounts.debugbar ?? (hasDom ? document.querySelector('.debugbar') : null);
+      const codewin = activeHost.mounts.codewin ?? (hasDom ? document.querySelector('.codewin') : null);
+      const resolved = {
+        monitorWindow, runStrip, debugbar, codewin,
+        blockEditor: codewin ? codewin.querySelector('#blockEditor') : null,
+        editorShell: codewin ? codewin.querySelector('.editor-shell') : null,
+        runtimeMonitor: monitorWindow ? monitorWindow.querySelector('#runtimeMonitor') : null,
+        outputDisclosure: monitorWindow ? monitorWindow.querySelector('.output-disclosure') : null,
+      };
+      if (monitorWindow || runStrip || debugbar) cachedTargets = resolved;
+      return resolved;
+    };
 
     const placeMiniScoreHost = () => {
       if (!miniScoreEl || !hasDom) return;
-      const targets = mountTargets();
+      const targets = resolveMountTargets();
       const wantCodewin = (splitMode || host.getUiLevel() === 'entry' || inspectorOpen) && targets.codewin;
       if (wantCodewin && targets.codewin) {
-        const anchor = targets.codewin.querySelector('#blockEditor') || targets.codewin.querySelector('.editor-shell');
-        if (miniScoreEl.parentElement !== targets.codewin) targets.codewin.insertBefore(miniScoreEl, anchor);
+        if (miniScoreEl.parentElement !== targets.codewin) {
+          const anchor = targets.blockEditor?.parentElement === targets.codewin
+            ? targets.blockEditor
+            : targets.editorShell?.parentElement === targets.codewin ? targets.editorShell : null;
+          targets.codewin.insertBefore(miniScoreEl, anchor);
+        }
         return;
       }
       if (targets.monitorWindow && miniScoreEl.parentElement !== targets.monitorWindow) {
-        targets.monitorWindow.insertBefore(miniScoreEl, targets.monitorWindow.querySelector('#runtimeMonitor'));
+        const anchor = targets.runtimeMonitor?.parentElement === targets.monitorWindow ? targets.runtimeMonitor : null;
+        targets.monitorWindow.insertBefore(miniScoreEl, anchor);
       }
     };
 
@@ -52877,14 +52984,19 @@ SOFTWARE.
 
     const applyScrubIndex = nextIndex => {
       if (nextIndex === null || snapCount === 0) {
-        scrubIndex = null;
-        activeHost.onHighlightTrace(null);
+        if (scrubIndex !== null) { scrubIndex = null; scrubVersion++; }
+        if (hasActiveHighlight) {
+          hasActiveHighlight = false;
+          activeHost.onHighlightTrace(null);
+        }
         markDirty(true);
         return;
       }
       scrubIndex = Math.max(0, Math.min(snapCount - 1, nextIndex));
+      scrubVersion++;
       const snap = snapshotAt(scrubIndex);
       if (snap) {
+        hasActiveHighlight = true;
         activeHost.onHighlightTrace({
           key: snap.key, line: snap.line, targetId: taskLanes.get(snap.taskId)?.targetId ?? null,
           summary: snap.summary, readOnly: true,
@@ -52900,11 +53012,10 @@ SOFTWARE.
     };
 
     const setSplitMode = active => {
-      const st = activeHost.getAppState();
-      const allowed = (st === 'PREPARING' || st === 'RUNNING' || st === 'PAUSED') && activeHost.getUiLevel() !== 'entry' && !inspectorOpen;
+      const allowed = isRunActiveState(activeHost.getAppState()) && activeHost.getUiLevel() !== 'entry' && !inspectorOpen;
       const next = active && allowed;
       if (splitMode === next) {
-        if (hasDom) document.body.classList.toggle('flow-split-run', splitMode);
+        if (hasDom && splitMode) document.body.classList.toggle('flow-split-run', true);
         return;
       }
       splitMode = next;
@@ -52929,7 +53040,7 @@ SOFTWARE.
 
     const ensureDom = () => {
       if (!hasDom || mounted) return;
-      const targets = mountTargets();
+      const targets = resolveMountTargets();
       if (!targets.monitorWindow && !targets.runStrip && !targets.debugbar) return;
       mounted = true;
 
@@ -52974,6 +53085,7 @@ SOFTWARE.
       panelEl.hidden = true;
 
       scrubberBarEl = makeEl('div', 'flow-scrubber', undefined, 'flowScrubber');
+      scrubberBarEl.hidden = true;
       const scrubBtns = makeEl('div', 'flow-scrubber-buttons');
       scrubPrevBtn = makeBtn('', '◀ 1つ まえを 見る', () => {
         if (snapCount > 0) applyScrubIndex(scrubIndex === null ? snapCount - 1 : scrubIndex - 1);
@@ -52996,6 +53108,7 @@ SOFTWARE.
       const setGuess = guess => {
         if (!pendingIfNode) return;
         activePrediction = { ...pendingIfNode, guess, resultText: '' };
+        predictVersion++;
         markDirty(true);
       };
       predictTrueBtn = makeBtn('', 'あてはまる', () => setGuess(true));
@@ -53036,10 +53149,12 @@ SOFTWARE.
       varSummaryEl = makeEl('summary', 'flow-var-summary', '📊 変わり方ひょう');
       varBodyEl = makeEl('div', 'flow-var-body');
       varDetailsEl.append(varSummaryEl, varBodyEl);
+      varDetailsEl.addEventListener('toggle', () => { if (varDetailsEl?.open) renderVarTable(); });
 
       panelEl.append(scrubberBarEl, predictBoxEl, whatIfBoxEl, varDetailsEl);
       if (targets.monitorWindow) {
-        targets.monitorWindow.insertBefore(panelEl, targets.monitorWindow.querySelector('.output-disclosure'));
+        const anchor = targets.outputDisclosure?.parentElement === targets.monitorWindow ? targets.outputDisclosure : null;
+        targets.monitorWindow.insertBefore(panelEl, anchor);
       }
       placeMiniScoreHost();
     };
@@ -53078,20 +53193,45 @@ SOFTWARE.
 
     const renderMiniScore = runActive => {
       if (!miniScoreEl || !miniScoreLanesBtn || !miniScoreSwitchBtn || !miniScoreCollapseBtn || !taskSheetEl || !taskSheetListEl) return;
-      const allLanes = laneOrder.map((id) => taskLanes.get(id)).filter(Boolean);
-      const liveCount = allLanes.filter((l) => l.state !== 'done').length;
-      const showScore = runActive && (distinctScriptKeys.size >= 2 || liveCount >= 2 || sawBroadcast || allLanes.length >= 2);
-      miniScoreEl.hidden = !showScore;
-      if (!showScore) { sheetOpen = false; taskSheetEl.hidden = true; return; }
+      const showScore = runActive && (sawBroadcast || laneOrder.length >= 2);
+      if (showScore !== renderedMiniShown) {
+        renderedMiniShown = showScore;
+        miniScoreEl.hidden = !showScore;
+      }
+      if (!showScore) {
+        renderedMiniVersion = -1;
+        if (sheetOpen || renderedSheetOpen) {
+          sheetOpen = false;
+          renderedSheetOpen = false;
+          taskSheetEl.hidden = true;
+        }
+        return;
+      }
 
       placeMiniScoreHost();
+      const pinnedId = activePinnedId();
+      if (
+        miniVersion === renderedMiniVersion &&
+        miniScoreCollapsed === renderedMiniCollapsed &&
+        sheetOpen === renderedSheetOpen &&
+        pinnedId === renderedPinnedId
+      ) return;
+      renderedMiniVersion = miniVersion;
+      renderedMiniCollapsed = miniScoreCollapsed;
+      renderedSheetOpen = sheetOpen;
+      renderedPinnedId = pinnedId;
+
+      const allLanes = [];
+      for (const id of laneOrder) {
+        const rec = taskLanes.get(id);
+        if (rec) allLanes.push(rec);
+      }
       miniScoreEl.dataset.collapsed = String(miniScoreCollapsed);
       miniScoreCollapseBtn.textContent = miniScoreCollapsed ? '並行を 開く' : 'たたむ';
       miniScoreLanesBtn.setAttribute('aria-expanded', String(sheetOpen));
       miniScoreSwitchBtn.setAttribute('aria-expanded', String(sheetOpen));
 
       miniScoreLanesBtn.textContent = '';
-      const pinnedId = activePinnedId();
       const pinnedLane = (pinnedId ? taskLanes.get(pinnedId) : null) ?? allLanes[0];
       if (miniScoreCollapsed) {
         const suffix = pinnedLane && (baseCloneCounts.get(pinnedLane.baseKey) || 0) > 1 ? ` #${pinnedLane.cloneIndex}` : '';
@@ -53132,6 +53272,8 @@ SOFTWARE.
 
     const renderScrubber = () => {
       if (!scrubberBarEl || !scrubPrevBtn || !scrubNextBtn || !scrubLiveBtn || !scrubInfoEl || !scrubReadoutEl) return;
+      if (scrubVersion === renderedScrubVersion) return;
+      renderedScrubVersion = scrubVersion;
       scrubberBarEl.hidden = snapCount === 0;
       if (snapCount === 0) return;
       const isScrub = scrubIndex !== null;
@@ -53157,6 +53299,9 @@ SOFTWARE.
 
     const renderPrediction = isPaused => {
       if (!predictBoxEl || !predictPromptEl || !predictTrueBtn || !predictFalseBtn || !predictFeedbackEl) return;
+      if (predictVersion === renderedPredictVersion && isPaused === renderedPredictPaused) return;
+      renderedPredictVersion = predictVersion;
+      renderedPredictPaused = isPaused;
       const showBox = isPaused && (pendingIfNode !== null || Boolean(activePrediction?.resultText));
       predictBoxEl.hidden = !showBox;
       if (!showBox) return;
@@ -53172,25 +53317,43 @@ SOFTWARE.
     const renderWhatIf = (isPaused, isFinished) => {
       if (!whatIfBoxEl || !whatIfQuickRowEl || !whatIfResultEl || !whatIfActualEl || !whatIfSimEl || !whatIfExtNoteEl) return;
       const showWhatIf = (isPaused || isFinished) && lastBranch !== null;
-      whatIfBoxEl.hidden = !showWhatIf;
-      if (!showWhatIf) return;
-      whatIfQuickRowEl.textContent = '';
-      for (const cand of buildWhatIfCandidates()) {
-        whatIfQuickRowEl.appendChild(makeBtn('flow-whatif-pill', cand.label, () => runCounterfactual(cand.override)));
+      if (showWhatIf !== renderedWhatIfShown) {
+        renderedWhatIfShown = showWhatIf;
+        whatIfBoxEl.hidden = !showWhatIf;
       }
-      whatIfResultEl.hidden = lastWhatIfResult === null;
-      if (lastWhatIfResult) {
-        whatIfActualEl.textContent = lastWhatIfResult.actualLine;
-        whatIfSimEl.textContent = lastWhatIfResult.simulatedLine;
-        whatIfExtNoteEl.hidden = !lastWhatIfResult.hasExtensions;
+      if (!showWhatIf) return;
+      if (renderedWhatIfBranch !== lastBranch) {
+        renderedWhatIfBranch = lastBranch;
+        whatIfQuickRowEl.textContent = '';
+        for (const cand of buildWhatIfCandidates()) {
+          whatIfQuickRowEl.appendChild(makeBtn('flow-whatif-pill', cand.label, () => runCounterfactual(cand.override)));
+        }
+      }
+      if (renderedWhatIfResult !== lastWhatIfResult) {
+        renderedWhatIfResult = lastWhatIfResult;
+        whatIfResultEl.hidden = lastWhatIfResult === null;
+        if (lastWhatIfResult) {
+          whatIfActualEl.textContent = lastWhatIfResult.actualLine;
+          whatIfSimEl.textContent = lastWhatIfResult.simulatedLine;
+          whatIfExtNoteEl.hidden = !lastWhatIfResult.hasExtensions;
+        }
       }
     };
 
     const renderVarTable = () => {
       if (!varDetailsEl || !varSummaryEl || !varBodyEl) return;
-      varDetailsEl.hidden = varChanges.length === 0;
-      if (varChanges.length === 0) return;
-      varSummaryEl.textContent = `📊 変わり方ひょう（${varChanges.length} かい）`;
+      const showVar = varChanges.length > 0;
+      if (showVar !== renderedVarShown) {
+        renderedVarShown = showVar;
+        varDetailsEl.hidden = !showVar;
+      }
+      if (!showVar) return;
+      if (varVersion !== renderedVarVersion) {
+        renderedVarVersion = varVersion;
+        varSummaryEl.textContent = `📊 変わり方ひょう（${varChanges.length} かい）`;
+      }
+      if (varDetailsEl.open === false || varVersion === renderedVarTableVersion) return;
+      renderedVarTableVersion = varVersion;
       varBodyEl.textContent = '';
       const table = makeEl('table', 'flow-var-table');
       const thead = makeEl('thead');
@@ -53209,35 +53372,56 @@ SOFTWARE.
     };
 
     const flushDom = () => {
-      if (throttleTimer !== null) { clearTimeout(throttleTimer); throttleTimer = null; }
+      cancelPendingFlush();
       dirty = false;
       lastFlushMs = Date.now();
       if (!hasDom) return;
-      ensureDom();
       const state = host.getAppState();
-      const runActive = state === 'PREPARING' || state === 'RUNNING' || state === 'PAUSED';
+      const runActive = isRunActiveState(state);
+      if (!mounted) {
+        if (!runActive) return;
+        ensureDom();
+        if (!mounted) return;
+      }
       const isPaused = state === 'PAUSED';
       const isFinished = Boolean(activeHost.isRunFinished());
       const entry = host.getUiLevel() === 'entry';
 
-      if (splitToggleBtn) {
-        splitToggleBtn.hidden = !(runActive && !entry && !inspectorOpen);
-        splitToggleBtn.setAttribute('aria-pressed', String(splitMode));
-        splitToggleBtn.textContent = splitMode ? '画面を 大きく 見る' : '本文と ならべて 見る';
-      }
       if ((!runActive || entry || inspectorOpen) && splitMode) {
         splitMode = false;
         document.body.classList.remove('flow-split-run');
       }
+      if (splitToggleBtn) {
+        const showSplit = runActive && !entry && !inspectorOpen;
+        if (showSplit !== renderedSplitVisible) {
+          renderedSplitVisible = showSplit;
+          splitToggleBtn.hidden = !showSplit;
+        }
+        if (splitMode !== renderedSplitMode) {
+          renderedSplitMode = splitMode;
+          splitToggleBtn.setAttribute('aria-pressed', String(splitMode));
+          splitToggleBtn.textContent = splitMode ? '画面を 大きく 見る' : '本文と ならべて 見る';
+        }
+      }
       if (stripSnapEl) {
-        stripSnapEl.hidden = !(runActive && liveStripText !== '');
-        if (runActive && liveStripText !== '') stripSnapEl.textContent = liveStripText;
+        const showStrip = runActive && liveStripText !== '';
+        if (showStrip !== renderedStripShown) {
+          renderedStripShown = showStrip;
+          stripSnapEl.hidden = !showStrip;
+        }
+        if (showStrip && liveStripText !== renderedStripText) {
+          renderedStripText = liveStripText;
+          stripSnapEl.textContent = liveStripText;
+        }
       }
 
       renderMiniScore(runActive);
       if (panelEl) {
         const hasBody = runActive && (snapCount > 0 || (isPaused && pendingIfNode !== null) || ((isPaused || isFinished) && lastBranch !== null) || varChanges.length > 0);
-        panelEl.hidden = !hasBody;
+        if (hasBody !== renderedPanelVisible) {
+          renderedPanelVisible = hasBody;
+          panelEl.hidden = !hasBody;
+        }
         if (hasBody) {
           renderScrubber();
           renderPrediction(isPaused);
@@ -53248,16 +53432,21 @@ SOFTWARE.
     };
 
     const clearRunState = () => {
+      cancelPendingFlush();
+      if (splitScrollRaf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(splitScrollRaf);
+        splitScrollRaf = null;
+      }
+      dirty = false;
       unwrapPrng();
       taskLanes.clear();
       baseCloneCounts.clear();
-      distinctScriptKeys.clear();
       branchOccurrences.clear();
       laneOrder.length = 0;
       pinnedTaskId = userPinnedTaskId = null;
       sawBroadcast = activeBroadcastWaiting = sheetOpen = false;
       activeBroadcastMessage = lastSpeechText = liveStripText = '';
-      snapRing.fill(undefined);
+      if (snapCount > 0) snapRing.fill(undefined);
       snapHead = snapCount = stepCounter = inputSeq = askCount = 0;
       scrubIndex = null;
       lastSnapCaptureMs = -Infinity;
@@ -53266,7 +53455,14 @@ SOFTWARE.
       lastWhatIfResult = null;
       activePrediction = null;
       pendingIfNode = null;
-      activeHost.onHighlightTrace(null);
+      miniVersion++;
+      scrubVersion++;
+      predictVersion++;
+      varVersion++;
+      if (hasActiveHighlight) {
+        hasActiveHighlight = false;
+        activeHost.onHighlightTrace(null);
+      }
     };
 
     const recordInput = event => {
@@ -53274,8 +53470,9 @@ SOFTWARE.
     };
 
     const refreshPendingPrediction = (hintTask) => {
+      const prev = pendingIfNode;
       if (host.getAppState() !== 'PAUSED') {
-        pendingIfNode = null;
+        if (prev !== null) { pendingIfNode = null; predictVersion++; }
         return;
       }
       const sched = host.getScheduler();
@@ -53289,9 +53486,13 @@ SOFTWARE.
       const nextNode = peekNextStatement(tracked);
       if (tracked && nextNode?.kind === 'IfStatement') {
         const loc = resolveLoc(tracked, nextNode);
-        pendingIfNode = { taskId: tracked.taskId, key: loc.key, line: loc.line };
-      } else {
+        if (!prev || prev.taskId !== tracked.taskId || prev.key !== loc.key || prev.line !== loc.line) {
+          pendingIfNode = { taskId: tracked.taskId, key: loc.key, line: loc.line };
+          predictVersion++;
+        }
+      } else if (prev !== null) {
         pendingIfNode = null;
+        predictVersion++;
       }
     };
 
@@ -53312,28 +53513,34 @@ SOFTWARE.
           if (hasDom) document.body.classList.remove('flow-split-run');
           activeHost.onSplitModeChange(false);
         }
-        markDirty(true);
+        if (mounted) markDirty(true);
       },
       onRunStateChange() {
         const state = host.getAppState();
+        if (!mounted && !isRunActiveState(state)) return;
         if (state === 'RUNNING') {
-          pendingIfNode = null;
-          activePrediction = null;
+          if (pendingIfNode !== null || activePrediction !== null) {
+            pendingIfNode = null;
+            activePrediction = null;
+            predictVersion++;
+          }
           if (scrubIndex !== null) applyScrubIndex(null);
         } else if (state === 'PAUSED') {
           refreshPendingPrediction();
         }
         markDirty(state === 'PAUSED' || Boolean(activeHost.isRunFinished()));
       },
-      onEditMutated() { clearRunState(); markDirty(true); },
+      onEditMutated() { clearRunState(); if (mounted) markDirty(true); },
       onUiLevelChange() {
         if (host.getUiLevel() === 'entry' && splitMode) setSplitMode(false);
+        if (!mounted) return;
         placeMiniScoreHost();
         markDirty(true);
       },
       onInspectorChange(open) {
         inspectorOpen = open;
         if (open && splitMode) setSplitMode(false);
+        if (!mounted) return;
         placeMiniScoreHost();
         markDirty(true);
       },
@@ -53344,13 +53551,18 @@ SOFTWARE.
         if (!isTrackedTask(task)) { markDirty(false); return; }
         if (activePrediction && activePrediction.guess === null && activePrediction.resultText !== '') {
           activePrediction = null;
+          predictVersion++;
         }
       },
       onAfterStatement(task, node) {
         const lane = ensureLane(task);
         if (task.state === 'BLOCKED') { lane.state = 'waiting'; pushLaneSample(lane, 2); }
-        else if (task.state === 'DONE' || task.state === 'CANCELLED' || task.state === 'ERROR') lane.state = 'done';
-        else lane.state = 'active';
+        else if (task.state === 'DONE' || task.state === 'CANCELLED' || task.state === 'ERROR') {
+          if (lane.state !== 'done') { lane.state = 'done'; miniVersion++; }
+        } else if (lane.state !== 'active') {
+          lane.state = 'active';
+          miniVersion++;
+        }
         if (lastBranch && lastBranch.inScope && lastBranch.taskId === task.taskId) {
           if (task.state === 'DONE' || task.state === 'CANCELLED' || task.state === 'ERROR' || (task.state !== 'BLOCKED' && task.execStack.length <= lastBranch.scopeDepth)) {
             lastBranch.inScope = false;
@@ -53420,6 +53632,7 @@ SOFTWARE.
             activePrediction.resultText = activePrediction.guess === Boolean(event.outcome) ? '🎯 あたり！' : `💡 ちがったよ（こたえ：${word}）`;
             activePrediction.guess = null;
             pendingIfNode = null;
+            predictVersion++;
           }
         } else if (event.kind === 'loop') {
           const iter = event.iteration ?? 0;
@@ -53431,6 +53644,7 @@ SOFTWARE.
           summary = liveStripText = `${varName}：${beforeText} → ${afterText}`;
           if (varChanges.length >= VAR_LOG_LIMIT) varChanges.shift();
           varChanges.push({ step: stepCounter + 1, varName, beforeText, afterText });
+          varVersion++;
           if (lastBranch && lastBranch.inScope && !lastBranch.effectText) lastBranch.effectText = `${varName} → ${afterText}`;
         } else if (event.kind === 'broadcast') {
           const msg = shortText(event.message || '', 14);
@@ -53467,8 +53681,7 @@ SOFTWARE.
       runCounterfactual,
       flushNow: flushDom,
       destroy() {
-        if (throttleTimer !== null) { clearTimeout(throttleTimer); throttleTimer = null; }
-        if (rafId !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = null; }
+        cancelPendingFlush();
         if (splitScrollRaf !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(splitScrollRaf); splitScrollRaf = null; }
         unwrapPrng();
         if (hasDom) {
@@ -53479,6 +53692,15 @@ SOFTWARE.
           panelEl?.remove();
         }
         mounted = false;
+        cachedTargets = null;
+        hasActiveHighlight = false;
+        renderedSplitVisible = renderedSplitMode = renderedStripShown = renderedPanelVisible = false;
+        renderedMiniShown = renderedMiniCollapsed = renderedSheetOpen = renderedPredictPaused = renderedWhatIfShown = renderedVarShown = false;
+        renderedStripText = '';
+        renderedPinnedId = null;
+        renderedWhatIfBranch = null;
+        renderedWhatIfResult = null;
+        renderedMiniVersion = renderedScrubVersion = renderedPredictVersion = renderedVarVersion = renderedVarTableVersion = -1;
       },
     };
   }
@@ -57640,7 +57862,6 @@ SOFTWARE.
   const CODE_FLOW_VIRTUAL_THRESHOLD = 200;
   const CODE_FLOW_DEGRADE_LINES = 1000;
   const CODE_FLOW_DEGRADE_CHARS = 85000;
-  const CODE_FLOW_STORAGE_PREFIX = 'akari.codeFlowFade.';
   const CODE_FLOW_ACTOR_COLORS = Object.freeze(['#0f766e', '#b45309', '#1d4ed8', '#9333ea', '#be123c', '#15803d']);
   const CODE_FLOW_COMPARE_OPS = Object.freeze([
     { op: 'GTE', label: '以上' }, { op: 'LTE', label: '以下' }, { op: 'GT', label: 'より大きい' },
@@ -58353,11 +58574,6 @@ SOFTWARE.
       const b = cfEl('button', cls, text, attrs); b.type = 'button'; if (onClick) b.onclick = onClick; return b;
     };
 
-    const readStoredFade = key => {
-      try { const v = localStorage.getItem(CODE_FLOW_STORAGE_PREFIX + key); if (v === 'full' || v === 'light' || v === 'none') return v; } catch (_) {}
-      return null;
-    };
-    const writeStoredFade = (key, mode) => { try { localStorage.setItem(CODE_FLOW_STORAGE_PREFIX + key, mode); } catch (_) {} };
     const levelBucket = (level, isMeijin) => (isMeijin ? 'meijin' : level === 'advanced' ? 'advanced' : 'basic');
     const defaultFadeFor = isMeijin => (isMeijin ? 'none' : 'full');
 
@@ -58974,14 +59190,14 @@ SOFTWARE.
     const redrawActiveSurface = () => { if (cardMode) renderCards(); else renderTrack(); };
     const setFadeMode = (mode, persist = true) => {
       fadeMode = mode;
-      if (persist) { const bucket = levelBucket(currentLevel, currentMeijin); userFadeByLevel.set(bucket, mode); writeStoredFade(bucket, mode); }
+      if (persist) userFadeByLevel.set(levelBucket(currentLevel, currentMeijin), mode);
       syncBarAndDock(); redrawActiveSurface();
     };
     const syncLevel = (level, isMeijin) => {
       const sameLevel = level === currentLevel && isMeijin === currentMeijin;
       currentLevel = level; currentMeijin = isMeijin;
       const bucket = levelBucket(level, isMeijin);
-      const nextFade = userFadeByLevel.get(bucket) ?? readStoredFade(bucket) ?? defaultFadeFor(isMeijin);
+      const nextFade = userFadeByLevel.get(bucket) ?? defaultFadeFor(isMeijin);
       const fadeChanged = nextFade !== fadeMode; fadeMode = nextFade;
       if (cardMode && sameLevel && !fadeChanged && host.getSource() === lastSource) { if (gateOpen && isGateContextStale()) closeGateDrawer(false); syncBarAndDock(); return; }
       recomputeModel(); if (gateOpen && isGateContextStale()) closeGateDrawer(false);
@@ -59032,6 +59248,13 @@ SOFTWARE.
     };
     // Event wiring
     const ALT_ARROW_MAP = Object.freeze({ ArrowLeft: 'outdent', ArrowRight: 'indent', ArrowUp: 'move-up', ArrowDown: 'move-down' });
+    const keepEditorFocusOnPointer = event => {
+      if (event.button !== 0 || !codeFlowAsButton(event.target?.closest('button') || null)) return;
+      if (document.activeElement === editor || cardSurface.contains(document.activeElement)) event.preventDefault();
+    };
+    flowBar.addEventListener('mousedown', keepEditorFocusOnPointer, { signal });
+    dock.addEventListener('mousedown', keepEditorFocusOnPointer, { signal });
+    railOverlay.addEventListener('mousedown', keepEditorFocusOnPointer, { signal });
     flowBar.addEventListener('click', event => {
       const btn = codeFlowAsButton(event.target?.closest('button') || null);
       if (!btn || btn.disabled) return;
@@ -60870,17 +61093,23 @@ SOFTWARE.
         undo: appCalls.undo,
         redo: appCalls.redoDo,
       });
-      if (typeof ResizeObserver === 'function')
+      if (typeof ResizeObserver === 'function') {
+        let codeFlowResizeRaf = 0;
         new ResizeObserver(() => {
-          if (
-            appVars.el.editor.clientWidth &&
-            appCalls.shownEditorMode() === 'code' &&
-            !appVars.sourceOverviewOpen &&
-            appVars.codeFlowCommitDepth === 0 &&
-            !(appVars.codeFlow?.isCardMode() && document.activeElement?.getAttribute?.('data-code-card-input') === 'true')
-          )
-            appVars.codeFlow?.refresh();
+          if (codeFlowResizeRaf) return;
+          codeFlowResizeRaf = requestAnimationFrame(() => {
+            codeFlowResizeRaf = 0;
+            if (
+              appVars.el.editor.clientWidth &&
+              appCalls.shownEditorMode() === 'code' &&
+              !appVars.sourceOverviewOpen &&
+              appVars.codeFlowCommitDepth === 0 &&
+              !(appVars.codeFlow?.isCardMode() && document.activeElement?.getAttribute?.('data-code-card-input') === 'true')
+            )
+              appVars.codeFlow?.refresh();
+          });
         }).observe(appVars.el.editor);
+      }
     }
     appVars.flowRuntime = createFlowRuntimeController({
       getProject: () => appVars.project,
@@ -61150,7 +61379,7 @@ SOFTWARE.
           root.contains(event.target) ||
           event.target === binding.textarea ||
           // The focus may go to the note's rewrites (Tab from the code): they decide the pending edit themselves.
-          event.target.closest('#editorPending,#callablePending,#codeFlowBar,#codeFlowDock,#codeGateDrawer,#codeCardSurface,#codeFlowRail') ||
+          event.target.closest('#editorPending,#callablePending,#codeGateDrawer,#codeCardSurface') ||
           event.target.matches('#callableName,#callableArgs,#callablePhrase')
         )
           return;

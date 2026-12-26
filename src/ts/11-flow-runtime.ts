@@ -127,7 +127,12 @@ interface BranchContextRecord {
 interface VarChangeEntry { step: number; varName: string; beforeText: string; afterText: string }
 interface WhatIfCandidate { label: string; override: FlowCounterfactualOverride }
 interface PendingPrediction { taskId: string; key: string; line: number; guess: boolean | null; resultText: string }
+interface MountTargets {
+  monitorWindow: Element | null; runStrip: Element | null; debugbar: Element | null; codewin: Element | null;
+  blockEditor: Element | null; editorShell: Element | null; runtimeMonitor: Element | null; outputDisclosure: Element | null;
+}
 
+const EMPTY_VARS: { name: string; value: string }[] = [];
 const SNAP_LIMIT = 200;
 const INPUT_LOG_LIMIT = 100;
 const RANDOM_LOG_LIMIT = 200;
@@ -202,13 +207,14 @@ function ownerDisplayName(project: Project, task: Task): string {
 }
 
 function captureVarsSnapshot(runtime: Runtime | null, task: Task | null): { name: string; value: string }[] {
-  if (!runtime) return [];
+  if (!runtime) return EMPTY_VARS;
+  const actor = task ? runtime.actor(task.subject?.runtimeId || task.runtimeId) : null;
+  if (runtime.projectVars.size === 0 && (!actor || actor.vars.size === 0)) return EMPTY_VARS;
   const out: { name: string; value: string }[] = [];
   for (const [varName, val] of runtime.projectVars) {
     if (out.length >= 10) break;
     out.push({ name: varName, value: formatScalarValue(val) });
   }
-  const actor = task ? runtime.actor(task.subject?.runtimeId || task.runtimeId) : null;
   if (actor) {
     for (const [varName, val] of actor.vars) {
       if (out.length >= 12) break;
@@ -539,7 +545,6 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
   // Tier 1 state (O(1) telemetry & clone pinning)
   const taskLanes = new Map<string, TaskLaneRecord>();
   const baseCloneCounts = new Map<string, number>();
-  const distinctScriptKeys = new Set<string>();
   const branchOccurrences = new Map<string, number>();
   const laneOrder: string[] = [];
   let pinnedTaskId: string | null = null;
@@ -615,6 +620,33 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
   let varSummaryEl: HTMLElement | null = null;
   let varBodyEl: HTMLElement | null = null;
   let mounted = false;
+  let cachedTargets: MountTargets | null = null;
+  let hasActiveHighlight = false;
+  let miniVersion = 0;
+  let scrubVersion = 0;
+  let predictVersion = 0;
+  let varVersion = 0;
+  let renderedSplitVisible = false;
+  let renderedSplitMode = false;
+  let renderedStripShown = false;
+  let renderedStripText = '';
+  let renderedPanelVisible = false;
+  let renderedMiniShown = false;
+  let renderedMiniVersion = -1;
+  let renderedMiniCollapsed = false;
+  let renderedSheetOpen = false;
+  let renderedPinnedId: string | null = null;
+  let renderedScrubVersion = -1;
+  let renderedPredictVersion = -1;
+  let renderedPredictPaused = false;
+  let renderedWhatIfShown = false;
+  let renderedWhatIfBranch: BranchContextRecord | null = null;
+  let renderedWhatIfResult: FlowCounterfactualResult | null = null;
+  let renderedVarShown = false;
+  let renderedVarVersion = -1;
+  let renderedVarTableVersion = -1;
+
+  const isRunActiveState = (state: string): boolean => state === 'PREPARING' || state === 'RUNNING' || state === 'PAUSED';
 
   const makeEl = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string, id?: string): HTMLElementTagNameMap[K] => {
     const node = document.createElement(tag);
@@ -649,7 +681,6 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     let lane = taskLanes.get(task.taskId);
     if (lane) return lane;
     const baseKey = task.scriptId || `${task.targetId}:${task.eventType}`;
-    distinctScriptKeys.add(baseKey);
     const cloneIndex = (baseCloneCounts.get(baseKey) || 0) + 1;
     baseCloneCounts.set(baseKey, cloneIndex);
     lane = {
@@ -661,6 +692,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     taskLanes.set(task.taskId, lane);
     laneOrder.push(task.taskId);
     if (!pinnedTaskId) pinnedTaskId = task.taskId;
+    miniVersion++;
     return lane;
   };
 
@@ -668,6 +700,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     lane.samples[lane.sampleHead] = code;
     lane.sampleHead = (lane.sampleHead + 1) % LANE_SAMPLES;
     lane.lastAtMs = currentRunNow();
+    miniVersion++;
   };
 
   const activePinnedId = (): string | null => {
@@ -699,6 +732,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     snapRing[snapHead] = snap;
     snapHead = (snapHead + 1) % SNAP_LIMIT;
     if (snapCount < SNAP_LIMIT) snapCount++;
+    scrubVersion++;
   };
 
   const snapshotAt = (index: number): FlowTraceSnapshot | null => {
@@ -732,13 +766,20 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     };
   };
 
+  const cancelPendingFlush = () => {
+    if (throttleTimer !== null) { clearTimeout(throttleTimer); throttleTimer = null; }
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = null; }
+  };
+
   const markDirty = (immediate = false) => {
     dirty = true;
     if (!hasDom) return;
-    if (immediate || host.getAppState() === 'PAUSED') { flushDom(); return; }
+    const state = host.getAppState();
+    if (!mounted && !isRunActiveState(state)) { dirty = false; return; }
+    if (immediate || state === 'PAUSED') { flushDom(); return; }
     if (rafId !== null || throttleTimer !== null) return;
     const wait = FLUSH_INTERVAL_MS - (Date.now() - lastFlushMs);
-    if (wait > 0 && host.getAppState() === 'RUNNING') {
+    if (wait > 0 && state === 'RUNNING') {
       throttleTimer = setTimeout(() => { throttleTimer = null; if (dirty) markDirty(false); }, wait);
       return;
     }
@@ -747,24 +788,39 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     } else flushDom();
   };
 
-  const mountTargets = () => ({
-    monitorWindow: activeHost.mounts.monitorWindow ?? (hasDom ? document.querySelector('.monitor-window') : null),
-    runStrip: activeHost.mounts.runStrip ?? (hasDom ? document.getElementById('runStrip') : null),
-    debugbar: activeHost.mounts.debugbar ?? (hasDom ? document.querySelector('.debugbar') : null),
-    codewin: activeHost.mounts.codewin ?? (hasDom ? document.querySelector('.codewin') : null),
-  });
+  const resolveMountTargets = (): MountTargets => {
+    if (cachedTargets) return cachedTargets;
+    const monitorWindow = activeHost.mounts.monitorWindow ?? (hasDom ? document.querySelector('.monitor-window') : null);
+    const runStrip = activeHost.mounts.runStrip ?? (hasDom ? document.getElementById('runStrip') : null);
+    const debugbar = activeHost.mounts.debugbar ?? (hasDom ? document.querySelector('.debugbar') : null);
+    const codewin = activeHost.mounts.codewin ?? (hasDom ? document.querySelector('.codewin') : null);
+    const resolved: MountTargets = {
+      monitorWindow, runStrip, debugbar, codewin,
+      blockEditor: codewin ? codewin.querySelector('#blockEditor') : null,
+      editorShell: codewin ? codewin.querySelector('.editor-shell') : null,
+      runtimeMonitor: monitorWindow ? monitorWindow.querySelector('#runtimeMonitor') : null,
+      outputDisclosure: monitorWindow ? monitorWindow.querySelector('.output-disclosure') : null,
+    };
+    if (monitorWindow || runStrip || debugbar) cachedTargets = resolved;
+    return resolved;
+  };
 
   const placeMiniScoreHost = () => {
     if (!miniScoreEl || !hasDom) return;
-    const targets = mountTargets();
+    const targets = resolveMountTargets();
     const wantCodewin = (splitMode || host.getUiLevel() === 'entry' || inspectorOpen) && targets.codewin;
     if (wantCodewin && targets.codewin) {
-      const anchor = targets.codewin.querySelector('#blockEditor') || targets.codewin.querySelector('.editor-shell');
-      if (miniScoreEl.parentElement !== targets.codewin) targets.codewin.insertBefore(miniScoreEl, anchor);
+      if (miniScoreEl.parentElement !== targets.codewin) {
+        const anchor = targets.blockEditor?.parentElement === targets.codewin
+          ? targets.blockEditor
+          : targets.editorShell?.parentElement === targets.codewin ? targets.editorShell : null;
+        targets.codewin.insertBefore(miniScoreEl, anchor);
+      }
       return;
     }
     if (targets.monitorWindow && miniScoreEl.parentElement !== targets.monitorWindow) {
-      targets.monitorWindow.insertBefore(miniScoreEl, targets.monitorWindow.querySelector('#runtimeMonitor'));
+      const anchor = targets.runtimeMonitor?.parentElement === targets.monitorWindow ? targets.runtimeMonitor : null;
+      targets.monitorWindow.insertBefore(miniScoreEl, anchor);
     }
   };
 
@@ -852,14 +908,19 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
 
   const applyScrubIndex = (nextIndex: number | null) => {
     if (nextIndex === null || snapCount === 0) {
-      scrubIndex = null;
-      activeHost.onHighlightTrace(null);
+      if (scrubIndex !== null) { scrubIndex = null; scrubVersion++; }
+      if (hasActiveHighlight) {
+        hasActiveHighlight = false;
+        activeHost.onHighlightTrace(null);
+      }
       markDirty(true);
       return;
     }
     scrubIndex = Math.max(0, Math.min(snapCount - 1, nextIndex));
+    scrubVersion++;
     const snap = snapshotAt(scrubIndex);
     if (snap) {
+      hasActiveHighlight = true;
       activeHost.onHighlightTrace({
         key: snap.key, line: snap.line, targetId: taskLanes.get(snap.taskId)?.targetId ?? null,
         summary: snap.summary, readOnly: true,
@@ -875,11 +936,10 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
   };
 
   const setSplitMode = (active: boolean) => {
-    const st = activeHost.getAppState();
-    const allowed = (st === 'PREPARING' || st === 'RUNNING' || st === 'PAUSED') && activeHost.getUiLevel() !== 'entry' && !inspectorOpen;
+    const allowed = isRunActiveState(activeHost.getAppState()) && activeHost.getUiLevel() !== 'entry' && !inspectorOpen;
     const next = active && allowed;
     if (splitMode === next) {
-      if (hasDom) document.body.classList.toggle('flow-split-run', splitMode);
+      if (hasDom && splitMode) document.body.classList.toggle('flow-split-run', true);
       return;
     }
     splitMode = next;
@@ -904,7 +964,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
 
   const ensureDom = () => {
     if (!hasDom || mounted) return;
-    const targets = mountTargets();
+    const targets = resolveMountTargets();
     if (!targets.monitorWindow && !targets.runStrip && !targets.debugbar) return;
     mounted = true;
 
@@ -949,6 +1009,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     panelEl.hidden = true;
 
     scrubberBarEl = makeEl('div', 'flow-scrubber', undefined, 'flowScrubber');
+    scrubberBarEl.hidden = true;
     const scrubBtns = makeEl('div', 'flow-scrubber-buttons');
     scrubPrevBtn = makeBtn('', '◀ 1つ まえを 見る', () => {
       if (snapCount > 0) applyScrubIndex(scrubIndex === null ? snapCount - 1 : scrubIndex - 1);
@@ -971,6 +1032,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     const setGuess = (guess: boolean) => {
       if (!pendingIfNode) return;
       activePrediction = { ...pendingIfNode, guess, resultText: '' };
+      predictVersion++;
       markDirty(true);
     };
     predictTrueBtn = makeBtn('', 'あてはまる', () => setGuess(true));
@@ -1011,10 +1073,12 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     varSummaryEl = makeEl('summary', 'flow-var-summary', '📊 変わり方ひょう');
     varBodyEl = makeEl('div', 'flow-var-body');
     varDetailsEl.append(varSummaryEl, varBodyEl);
+    varDetailsEl.addEventListener('toggle', () => { if (varDetailsEl?.open) renderVarTable(); });
 
     panelEl.append(scrubberBarEl, predictBoxEl, whatIfBoxEl, varDetailsEl);
     if (targets.monitorWindow) {
-      targets.monitorWindow.insertBefore(panelEl, targets.monitorWindow.querySelector('.output-disclosure'));
+      const anchor = targets.outputDisclosure?.parentElement === targets.monitorWindow ? targets.outputDisclosure : null;
+      targets.monitorWindow.insertBefore(panelEl, anchor);
     }
     placeMiniScoreHost();
   };
@@ -1053,20 +1117,45 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
 
   const renderMiniScore = (runActive: boolean) => {
     if (!miniScoreEl || !miniScoreLanesBtn || !miniScoreSwitchBtn || !miniScoreCollapseBtn || !taskSheetEl || !taskSheetListEl) return;
-    const allLanes = laneOrder.map((id) => taskLanes.get(id)!).filter(Boolean);
-    const liveCount = allLanes.filter((l) => l.state !== 'done').length;
-    const showScore = runActive && (distinctScriptKeys.size >= 2 || liveCount >= 2 || sawBroadcast || allLanes.length >= 2);
-    miniScoreEl.hidden = !showScore;
-    if (!showScore) { sheetOpen = false; taskSheetEl.hidden = true; return; }
+    const showScore = runActive && (sawBroadcast || laneOrder.length >= 2);
+    if (showScore !== renderedMiniShown) {
+      renderedMiniShown = showScore;
+      miniScoreEl.hidden = !showScore;
+    }
+    if (!showScore) {
+      renderedMiniVersion = -1;
+      if (sheetOpen || renderedSheetOpen) {
+        sheetOpen = false;
+        renderedSheetOpen = false;
+        taskSheetEl.hidden = true;
+      }
+      return;
+    }
 
     placeMiniScoreHost();
+    const pinnedId = activePinnedId();
+    if (
+      miniVersion === renderedMiniVersion &&
+      miniScoreCollapsed === renderedMiniCollapsed &&
+      sheetOpen === renderedSheetOpen &&
+      pinnedId === renderedPinnedId
+    ) return;
+    renderedMiniVersion = miniVersion;
+    renderedMiniCollapsed = miniScoreCollapsed;
+    renderedSheetOpen = sheetOpen;
+    renderedPinnedId = pinnedId;
+
+    const allLanes: TaskLaneRecord[] = [];
+    for (const id of laneOrder) {
+      const rec = taskLanes.get(id);
+      if (rec) allLanes.push(rec);
+    }
     miniScoreEl.dataset.collapsed = String(miniScoreCollapsed);
     miniScoreCollapseBtn.textContent = miniScoreCollapsed ? '並行を 開く' : 'たたむ';
     miniScoreLanesBtn.setAttribute('aria-expanded', String(sheetOpen));
     miniScoreSwitchBtn.setAttribute('aria-expanded', String(sheetOpen));
 
     miniScoreLanesBtn.textContent = '';
-    const pinnedId = activePinnedId();
     const pinnedLane = (pinnedId ? taskLanes.get(pinnedId) : null) ?? allLanes[0];
     if (miniScoreCollapsed) {
       const suffix = pinnedLane && (baseCloneCounts.get(pinnedLane.baseKey) || 0) > 1 ? ` #${pinnedLane.cloneIndex}` : '';
@@ -1107,6 +1196,8 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
 
   const renderScrubber = () => {
     if (!scrubberBarEl || !scrubPrevBtn || !scrubNextBtn || !scrubLiveBtn || !scrubInfoEl || !scrubReadoutEl) return;
+    if (scrubVersion === renderedScrubVersion) return;
+    renderedScrubVersion = scrubVersion;
     scrubberBarEl.hidden = snapCount === 0;
     if (snapCount === 0) return;
     const isScrub = scrubIndex !== null;
@@ -1132,6 +1223,9 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
 
   const renderPrediction = (isPaused: boolean) => {
     if (!predictBoxEl || !predictPromptEl || !predictTrueBtn || !predictFalseBtn || !predictFeedbackEl) return;
+    if (predictVersion === renderedPredictVersion && isPaused === renderedPredictPaused) return;
+    renderedPredictVersion = predictVersion;
+    renderedPredictPaused = isPaused;
     const showBox = isPaused && (pendingIfNode !== null || Boolean(activePrediction?.resultText));
     predictBoxEl.hidden = !showBox;
     if (!showBox) return;
@@ -1147,25 +1241,43 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
   const renderWhatIf = (isPaused: boolean, isFinished: boolean) => {
     if (!whatIfBoxEl || !whatIfQuickRowEl || !whatIfResultEl || !whatIfActualEl || !whatIfSimEl || !whatIfExtNoteEl) return;
     const showWhatIf = (isPaused || isFinished) && lastBranch !== null;
-    whatIfBoxEl.hidden = !showWhatIf;
-    if (!showWhatIf) return;
-    whatIfQuickRowEl.textContent = '';
-    for (const cand of buildWhatIfCandidates()) {
-      whatIfQuickRowEl.appendChild(makeBtn('flow-whatif-pill', cand.label, () => runCounterfactual(cand.override)));
+    if (showWhatIf !== renderedWhatIfShown) {
+      renderedWhatIfShown = showWhatIf;
+      whatIfBoxEl.hidden = !showWhatIf;
     }
-    whatIfResultEl.hidden = lastWhatIfResult === null;
-    if (lastWhatIfResult) {
-      whatIfActualEl.textContent = lastWhatIfResult.actualLine;
-      whatIfSimEl.textContent = lastWhatIfResult.simulatedLine;
-      whatIfExtNoteEl.hidden = !lastWhatIfResult.hasExtensions;
+    if (!showWhatIf) return;
+    if (renderedWhatIfBranch !== lastBranch) {
+      renderedWhatIfBranch = lastBranch;
+      whatIfQuickRowEl.textContent = '';
+      for (const cand of buildWhatIfCandidates()) {
+        whatIfQuickRowEl.appendChild(makeBtn('flow-whatif-pill', cand.label, () => runCounterfactual(cand.override)));
+      }
+    }
+    if (renderedWhatIfResult !== lastWhatIfResult) {
+      renderedWhatIfResult = lastWhatIfResult;
+      whatIfResultEl.hidden = lastWhatIfResult === null;
+      if (lastWhatIfResult) {
+        whatIfActualEl.textContent = lastWhatIfResult.actualLine;
+        whatIfSimEl.textContent = lastWhatIfResult.simulatedLine;
+        whatIfExtNoteEl.hidden = !lastWhatIfResult.hasExtensions;
+      }
     }
   };
 
   const renderVarTable = () => {
     if (!varDetailsEl || !varSummaryEl || !varBodyEl) return;
-    varDetailsEl.hidden = varChanges.length === 0;
-    if (varChanges.length === 0) return;
-    varSummaryEl.textContent = `📊 変わり方ひょう（${varChanges.length} かい）`;
+    const showVar = varChanges.length > 0;
+    if (showVar !== renderedVarShown) {
+      renderedVarShown = showVar;
+      varDetailsEl.hidden = !showVar;
+    }
+    if (!showVar) return;
+    if (varVersion !== renderedVarVersion) {
+      renderedVarVersion = varVersion;
+      varSummaryEl.textContent = `📊 変わり方ひょう（${varChanges.length} かい）`;
+    }
+    if (varDetailsEl.open === false || varVersion === renderedVarTableVersion) return;
+    renderedVarTableVersion = varVersion;
     varBodyEl.textContent = '';
     const table = makeEl('table', 'flow-var-table');
     const thead = makeEl('thead');
@@ -1184,35 +1296,56 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
   };
 
   const flushDom = () => {
-    if (throttleTimer !== null) { clearTimeout(throttleTimer); throttleTimer = null; }
+    cancelPendingFlush();
     dirty = false;
     lastFlushMs = Date.now();
     if (!hasDom) return;
-    ensureDom();
     const state = host.getAppState();
-    const runActive = state === 'PREPARING' || state === 'RUNNING' || state === 'PAUSED';
+    const runActive = isRunActiveState(state);
+    if (!mounted) {
+      if (!runActive) return;
+      ensureDom();
+      if (!mounted) return;
+    }
     const isPaused = state === 'PAUSED';
     const isFinished = Boolean(activeHost.isRunFinished());
     const entry = host.getUiLevel() === 'entry';
 
-    if (splitToggleBtn) {
-      splitToggleBtn.hidden = !(runActive && !entry && !inspectorOpen);
-      splitToggleBtn.setAttribute('aria-pressed', String(splitMode));
-      splitToggleBtn.textContent = splitMode ? '画面を 大きく 見る' : '本文と ならべて 見る';
-    }
     if ((!runActive || entry || inspectorOpen) && splitMode) {
       splitMode = false;
       document.body.classList.remove('flow-split-run');
     }
+    if (splitToggleBtn) {
+      const showSplit = runActive && !entry && !inspectorOpen;
+      if (showSplit !== renderedSplitVisible) {
+        renderedSplitVisible = showSplit;
+        splitToggleBtn.hidden = !showSplit;
+      }
+      if (splitMode !== renderedSplitMode) {
+        renderedSplitMode = splitMode;
+        splitToggleBtn.setAttribute('aria-pressed', String(splitMode));
+        splitToggleBtn.textContent = splitMode ? '画面を 大きく 見る' : '本文と ならべて 見る';
+      }
+    }
     if (stripSnapEl) {
-      stripSnapEl.hidden = !(runActive && liveStripText !== '');
-      if (runActive && liveStripText !== '') stripSnapEl.textContent = liveStripText;
+      const showStrip = runActive && liveStripText !== '';
+      if (showStrip !== renderedStripShown) {
+        renderedStripShown = showStrip;
+        stripSnapEl.hidden = !showStrip;
+      }
+      if (showStrip && liveStripText !== renderedStripText) {
+        renderedStripText = liveStripText;
+        stripSnapEl.textContent = liveStripText;
+      }
     }
 
     renderMiniScore(runActive);
     if (panelEl) {
       const hasBody = runActive && (snapCount > 0 || (isPaused && pendingIfNode !== null) || ((isPaused || isFinished) && lastBranch !== null) || varChanges.length > 0);
-      panelEl.hidden = !hasBody;
+      if (hasBody !== renderedPanelVisible) {
+        renderedPanelVisible = hasBody;
+        panelEl.hidden = !hasBody;
+      }
       if (hasBody) {
         renderScrubber();
         renderPrediction(isPaused);
@@ -1223,16 +1356,21 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
   };
 
   const clearRunState = () => {
+    cancelPendingFlush();
+    if (splitScrollRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(splitScrollRaf);
+      splitScrollRaf = null;
+    }
+    dirty = false;
     unwrapPrng();
     taskLanes.clear();
     baseCloneCounts.clear();
-    distinctScriptKeys.clear();
     branchOccurrences.clear();
     laneOrder.length = 0;
     pinnedTaskId = userPinnedTaskId = null;
     sawBroadcast = activeBroadcastWaiting = sheetOpen = false;
     activeBroadcastMessage = lastSpeechText = liveStripText = '';
-    snapRing.fill(undefined);
+    if (snapCount > 0) snapRing.fill(undefined);
     snapHead = snapCount = stepCounter = inputSeq = askCount = 0;
     scrubIndex = null;
     lastSnapCaptureMs = -Infinity;
@@ -1241,7 +1379,14 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     lastWhatIfResult = null;
     activePrediction = null;
     pendingIfNode = null;
-    activeHost.onHighlightTrace(null);
+    miniVersion++;
+    scrubVersion++;
+    predictVersion++;
+    varVersion++;
+    if (hasActiveHighlight) {
+      hasActiveHighlight = false;
+      activeHost.onHighlightTrace(null);
+    }
   };
 
   const recordInput = (event: Omit<FlowInputEvent, 'seq'>) => {
@@ -1249,8 +1394,9 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
   };
 
   const refreshPendingPrediction = (hintTask?: Task) => {
+    const prev = pendingIfNode;
     if (host.getAppState() !== 'PAUSED') {
-      pendingIfNode = null;
+      if (prev !== null) { pendingIfNode = null; predictVersion++; }
       return;
     }
     const sched = host.getScheduler();
@@ -1264,9 +1410,13 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     const nextNode = peekNextStatement(tracked);
     if (tracked && nextNode?.kind === 'IfStatement') {
       const loc = resolveLoc(tracked, nextNode);
-      pendingIfNode = { taskId: tracked.taskId, key: loc.key, line: loc.line };
-    } else {
+      if (!prev || prev.taskId !== tracked.taskId || prev.key !== loc.key || prev.line !== loc.line) {
+        pendingIfNode = { taskId: tracked.taskId, key: loc.key, line: loc.line };
+        predictVersion++;
+      }
+    } else if (prev !== null) {
       pendingIfNode = null;
+      predictVersion++;
     }
   };
 
@@ -1287,28 +1437,34 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
         if (hasDom) document.body.classList.remove('flow-split-run');
         activeHost.onSplitModeChange(false);
       }
-      markDirty(true);
+      if (mounted) markDirty(true);
     },
     onRunStateChange() {
       const state = host.getAppState();
+      if (!mounted && !isRunActiveState(state)) return;
       if (state === 'RUNNING') {
-        pendingIfNode = null;
-        activePrediction = null;
+        if (pendingIfNode !== null || activePrediction !== null) {
+          pendingIfNode = null;
+          activePrediction = null;
+          predictVersion++;
+        }
         if (scrubIndex !== null) applyScrubIndex(null);
       } else if (state === 'PAUSED') {
         refreshPendingPrediction();
       }
       markDirty(state === 'PAUSED' || Boolean(activeHost.isRunFinished()));
     },
-    onEditMutated() { clearRunState(); markDirty(true); },
+    onEditMutated() { clearRunState(); if (mounted) markDirty(true); },
     onUiLevelChange() {
       if (host.getUiLevel() === 'entry' && splitMode) setSplitMode(false);
+      if (!mounted) return;
       placeMiniScoreHost();
       markDirty(true);
     },
     onInspectorChange(open: boolean) {
       inspectorOpen = open;
       if (open && splitMode) setSplitMode(false);
+      if (!mounted) return;
       placeMiniScoreHost();
       markDirty(true);
     },
@@ -1319,13 +1475,18 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
       if (!isTrackedTask(task)) { markDirty(false); return; }
       if (activePrediction && activePrediction.guess === null && activePrediction.resultText !== '') {
         activePrediction = null;
+        predictVersion++;
       }
     },
     onAfterStatement(task: Task, node: Statement) {
       const lane = ensureLane(task);
       if (task.state === 'BLOCKED') { lane.state = 'waiting'; pushLaneSample(lane, 2); }
-      else if (task.state === 'DONE' || task.state === 'CANCELLED' || task.state === 'ERROR') lane.state = 'done';
-      else lane.state = 'active';
+      else if (task.state === 'DONE' || task.state === 'CANCELLED' || task.state === 'ERROR') {
+        if (lane.state !== 'done') { lane.state = 'done'; miniVersion++; }
+      } else if (lane.state !== 'active') {
+        lane.state = 'active';
+        miniVersion++;
+      }
       if (lastBranch && lastBranch.inScope && lastBranch.taskId === task.taskId) {
         if (task.state === 'DONE' || task.state === 'CANCELLED' || task.state === 'ERROR' || (task.state !== 'BLOCKED' && task.execStack.length <= lastBranch.scopeDepth)) {
           lastBranch.inScope = false;
@@ -1395,6 +1556,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
           activePrediction.resultText = activePrediction.guess === Boolean(event.outcome) ? '🎯 あたり！' : `💡 ちがったよ（こたえ：${word}）`;
           activePrediction.guess = null;
           pendingIfNode = null;
+          predictVersion++;
         }
       } else if (event.kind === 'loop') {
         const iter = event.iteration ?? 0;
@@ -1406,6 +1568,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
         summary = liveStripText = `${varName}：${beforeText} → ${afterText}`;
         if (varChanges.length >= VAR_LOG_LIMIT) varChanges.shift();
         varChanges.push({ step: stepCounter + 1, varName, beforeText, afterText });
+        varVersion++;
         if (lastBranch && lastBranch.inScope && !lastBranch.effectText) lastBranch.effectText = `${varName} → ${afterText}`;
       } else if (event.kind === 'broadcast') {
         const msg = shortText(event.message || '', 14);
@@ -1442,8 +1605,7 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
     runCounterfactual,
     flushNow: flushDom,
     destroy() {
-      if (throttleTimer !== null) { clearTimeout(throttleTimer); throttleTimer = null; }
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = null; }
+      cancelPendingFlush();
       if (splitScrollRaf !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(splitScrollRaf); splitScrollRaf = null; }
       unwrapPrng();
       if (hasDom) {
@@ -1454,6 +1616,15 @@ export function createFlowRuntimeController(host: FlowRuntimeHost): FlowRuntimeC
         panelEl?.remove();
       }
       mounted = false;
+      cachedTargets = null;
+      hasActiveHighlight = false;
+      renderedSplitVisible = renderedSplitMode = renderedStripShown = renderedPanelVisible = false;
+      renderedMiniShown = renderedMiniCollapsed = renderedSheetOpen = renderedPredictPaused = renderedWhatIfShown = renderedVarShown = false;
+      renderedStripText = '';
+      renderedPinnedId = null;
+      renderedWhatIfBranch = null;
+      renderedWhatIfResult = null;
+      renderedMiniVersion = renderedScrubVersion = renderedPredictVersion = renderedVarVersion = renderedVarTableVersion = -1;
     },
   };
 }

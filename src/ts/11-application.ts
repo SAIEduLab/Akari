@@ -1594,17 +1594,23 @@ export function initApp() {
       undo: appCalls.undo,
       redo: appCalls.redoDo,
     });
-    if (typeof ResizeObserver === 'function')
+    if (typeof ResizeObserver === 'function') {
+      let codeFlowResizeRaf = 0;
       new ResizeObserver(() => {
-        if (
-          appVars.el.editor.clientWidth &&
-          appCalls.shownEditorMode() === 'code' &&
-          !appVars.sourceOverviewOpen &&
-          appVars.codeFlowCommitDepth === 0 &&
-          !(appVars.codeFlow?.isCardMode() && document.activeElement?.getAttribute?.('data-code-card-input') === 'true')
-        )
-          appVars.codeFlow?.refresh();
+        if (codeFlowResizeRaf) return;
+        codeFlowResizeRaf = requestAnimationFrame(() => {
+          codeFlowResizeRaf = 0;
+          if (
+            appVars.el.editor.clientWidth &&
+            appCalls.shownEditorMode() === 'code' &&
+            !appVars.sourceOverviewOpen &&
+            appVars.codeFlowCommitDepth === 0 &&
+            !(appVars.codeFlow?.isCardMode() && document.activeElement?.getAttribute?.('data-code-card-input') === 'true')
+          )
+            appVars.codeFlow?.refresh();
+        });
       }).observe(appVars.el.editor);
+    }
   }
   appVars.flowRuntime = createFlowRuntimeController({
     getProject: () => appVars.project,
@@ -1874,7 +1880,7 @@ export function initApp() {
         root.contains(event.target as Element) ||
         event.target === binding.textarea ||
         // The focus may go to the note's rewrites (Tab from the code): they decide the pending edit themselves.
-        (event.target as Element).closest('#editorPending,#callablePending,#codeFlowBar,#codeFlowDock,#codeGateDrawer,#codeCardSurface,#codeFlowRail') ||
+        (event.target as Element).closest('#editorPending,#callablePending,#codeGateDrawer,#codeCardSurface') ||
         (event.target as Element).matches('#callableName,#callableArgs,#callablePhrase')
       )
         return;

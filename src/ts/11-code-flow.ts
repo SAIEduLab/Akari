@@ -129,7 +129,6 @@ interface LineClassification {
 const CODE_FLOW_VIRTUAL_THRESHOLD = 200;
 const CODE_FLOW_DEGRADE_LINES = 1000;
 const CODE_FLOW_DEGRADE_CHARS = 85000;
-const CODE_FLOW_STORAGE_PREFIX = 'akari.codeFlowFade.';
 const CODE_FLOW_ACTOR_COLORS: readonly string[] = Object.freeze(['#0f766e', '#b45309', '#1d4ed8', '#9333ea', '#be123c', '#15803d']);
 const CODE_FLOW_COMPARE_OPS: readonly { readonly op: CompareOp; readonly label: string }[] = Object.freeze([
   { op: 'GTE', label: '以上' }, { op: 'LTE', label: '以下' }, { op: 'GT', label: 'より大きい' },
@@ -845,11 +844,6 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
     const b = cfEl('button', cls, text, attrs); b.type = 'button'; if (onClick) b.onclick = onClick; return b;
   };
 
-  const readStoredFade = (key: string): CodeFlowFadeMode | null => {
-    try { const v = localStorage.getItem(CODE_FLOW_STORAGE_PREFIX + key); if (v === 'full' || v === 'light' || v === 'none') return v; } catch (_) {}
-    return null;
-  };
-  const writeStoredFade = (key: string, mode: CodeFlowFadeMode) => { try { localStorage.setItem(CODE_FLOW_STORAGE_PREFIX + key, mode); } catch (_) {} };
   const levelBucket = (level: string, isMeijin: boolean): string => (isMeijin ? 'meijin' : level === 'advanced' ? 'advanced' : 'basic');
   const defaultFadeFor = (isMeijin: boolean): CodeFlowFadeMode => (isMeijin ? 'none' : 'full');
 
@@ -1468,14 +1462,14 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
   const redrawActiveSurface = () => { if (cardMode) renderCards(); else renderTrack(); };
   const setFadeMode = (mode: CodeFlowFadeMode, persist = true) => {
     fadeMode = mode;
-    if (persist) { const bucket = levelBucket(currentLevel, currentMeijin); userFadeByLevel.set(bucket, mode); writeStoredFade(bucket, mode); }
+    if (persist) userFadeByLevel.set(levelBucket(currentLevel, currentMeijin), mode);
     syncBarAndDock(); redrawActiveSurface();
   };
   const syncLevel = (level: string, isMeijin: boolean) => {
     const sameLevel = level === currentLevel && isMeijin === currentMeijin;
     currentLevel = level; currentMeijin = isMeijin;
     const bucket = levelBucket(level, isMeijin);
-    const nextFade = userFadeByLevel.get(bucket) ?? readStoredFade(bucket) ?? defaultFadeFor(isMeijin);
+    const nextFade = userFadeByLevel.get(bucket) ?? defaultFadeFor(isMeijin);
     const fadeChanged = nextFade !== fadeMode; fadeMode = nextFade;
     if (cardMode && sameLevel && !fadeChanged && host.getSource() === lastSource) { if (gateOpen && isGateContextStale()) closeGateDrawer(false); syncBarAndDock(); return; }
     recomputeModel(); if (gateOpen && isGateContextStale()) closeGateDrawer(false);
@@ -1526,6 +1520,13 @@ export function createCodeFlowController(host: CodeFlowHost): CodeFlowController
   };
   // Event wiring
   const ALT_ARROW_MAP: { readonly [key: string]: string | undefined } = Object.freeze({ ArrowLeft: 'outdent', ArrowRight: 'indent', ArrowUp: 'move-up', ArrowDown: 'move-down' });
+  const keepEditorFocusOnPointer = (event: MouseEvent) => {
+    if (event.button !== 0 || !codeFlowAsButton((event.target as Element | null)?.closest('button') || null)) return;
+    if (document.activeElement === editor || cardSurface.contains(document.activeElement)) event.preventDefault();
+  };
+  flowBar.addEventListener('mousedown', keepEditorFocusOnPointer, { signal });
+  dock.addEventListener('mousedown', keepEditorFocusOnPointer, { signal });
+  railOverlay.addEventListener('mousedown', keepEditorFocusOnPointer, { signal });
   flowBar.addEventListener('click', event => {
     const btn = codeFlowAsButton((event.target as Element | null)?.closest('button') || null);
     if (!btn || btn.disabled) return;
