@@ -1,6 +1,6 @@
 {
   "schema": "akari-public-files-v1",
-  "productVersion": "2.0.1",
+  "productVersion": "2.1.0",
   "files": [
     ".gitattributes",
     ".github/CODEOWNERS",
@@ -10,9 +10,9 @@
     ".github/workflows/akari-work-authorization.yml",
     ".gitignore",
     "AUDIT.md",
-    "Akari_2_0_1.html",
+    "Akari_2_1_0.html",
     "EXTENSIONS.md",
-    "LANGUAGE_2_0_1.md",
+    "LANGUAGE_2_1_0.md",
     "LICENSE",
     "MANUAL.html",
     "Manual/.gitkeep",
@@ -240,7 +240,7 @@
     "audit/manifests/intended-behaviour-changes.json",
     "audit/manifests/language-form-coverage.json",
     "audit/manifests/product-tests.json",
-    "audit/manifests/release-2.0.1.json",
+    "audit/manifests/release-2.1.0.json",
     "audit/manifests/samples.json",
     "audit/public-files.json",
     "audit/renumber-release.mjs",
@@ -413,6 +413,9 @@
     "src/akari.html",
     "src/build.mjs",
     "src/css/editor.css",
+    "src/css/flow-blocks.css",
+    "src/css/flow-code.css",
+    "src/css/flow-runtime.css",
     "src/ts/00-prelude.ts",
     "src/ts/01-runtime-base.ts",
     "src/ts/01-runtime-model.ts",
@@ -443,6 +446,7 @@
     "src/ts/09-editor-sessions.ts",
     "src/ts/10-block-view.ts",
     "src/ts/10-diagnostic-text.ts",
+    "src/ts/10-flow-blocks.ts",
     "src/ts/10-view-base.ts",
     "src/ts/10-view-drawing.ts",
     "src/ts/10-view-editing.ts",
@@ -453,6 +457,8 @@
     "src/ts/11-app-tools-core.ts",
     "src/ts/11-app-tools.ts",
     "src/ts/11-application.ts",
+    "src/ts/11-code-flow.ts",
+    "src/ts/11-flow-runtime.ts",
     "src/ts/12-public-api.ts",
     "src/types/app.d.ts",
     "src/types/assist.d.ts",
@@ -473,5 +479,5 @@
     "src/types/view.d.ts",
     "tsconfig.json"
   ],
-  "productFile": "Akari_2_0_1.html"
+  "productFile": "Akari_2_1_0.html"
 }

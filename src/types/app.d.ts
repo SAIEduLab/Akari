@@ -6,6 +6,8 @@ import type { AkariError } from '../ts/02-language-contracts.ts';
 import type { scriptMetadataFromHeading } from '../ts/07-semantic-analysis-core.ts';
 import type { decodeWorkspaceHistory } from '../ts/07-semantic-analysis.ts';
 import type { createBlockEditorView } from '../ts/10-block-view.ts';
+import type { CodeFlowController } from '../ts/11-code-flow.ts';
+import type { FlowRuntimeController, FlowTraceHighlight } from '../ts/11-flow-runtime.ts';
 import type { prepareBlockEdit } from '../ts/09-editor-sessions.ts';
 import type { AssistCandidate } from './assist.d.ts';
 import type { BlockTree, InsertLocation } from './blocks.d.ts';
@@ -16,7 +18,7 @@ import type { AssetRecord, Proposal, RuntimeValue } from './runtime.d.ts';
 import type { ActionDefinitionData, Component, ComponentType, Costume, MeijinScript, EventFilter, EventName, FunctionDefinitionData, Project, ProjectScript, Sound, Stage } from './project.d.ts';
 import type { Script, Statement } from './syntax.d.ts';
 import type { Heading, Readable, UnfilteredHeading } from './syntax-base.d.ts';
-import type { OperationAnswer, ViewOperation } from './block-view.d.ts';
+import type { FlowBranchTrace, FlowLoopTrace, OperationAnswer, ViewOperation } from './block-view.d.ts';
 import type { AkariCore, AssetRuntimeCache, EventScheduler, RuntimeModel, StageView } from './view.d.ts';
 import type { ErrorRecord, RuntimeError, Task } from './scheduler.d.ts';
 import type { RuntimeUi } from './run.d.ts';
@@ -68,6 +70,20 @@ export interface TutorialTrace {
   statements: { kind: string; op: string | null; x: number; y: number; click: number }[]; speech: string[];
   observations: { x: number; y: number; score: RuntimeValue | undefined; direction: number; scale: number; costume: string | null }[];
   clicks: number; busy: boolean; sawTask: boolean; complete: boolean; failed: boolean;
+}
+
+export interface FlowLiveTraceState {
+  active: boolean;
+  key: string | null;
+  activeLine: number | null;
+  scrubHighlight: FlowTraceHighlight | null;
+  branchOutcomes: Map<number, boolean>;
+  branches: Map<number, FlowBranchTrace>;
+  loops: Map<number, FlowLoopTrace>;
+  varDeltas: Map<number, { readonly name: string; readonly beforeText: string; readonly afterText: string }>;
+  evalNotes: Map<number, string>;
+  lineHits: Map<number, number>;
+  pinnedLabel: string | null;
 }
 
 // The state the application shares with its parts, assigned by initApp at its top level. initApp calls some of the
@@ -136,6 +152,8 @@ export interface AppVars {
   PAUSED_STATUS: string; questionCb: ((answer: string) => void) | null; exportBusy: boolean; exportGeneration: number;
   pauseSlotPressedAt: number; samplePreviewUrls: Map<string, string>; paintEditor: { open(): void; hasDrawing: () => boolean };
   storedUiLevel: string | null; storedEditorMode: string | null; PART_PLACES: string; partPressed: boolean;
+  codeFlow: CodeFlowController | null; flowRuntime: FlowRuntimeController | null; flowLiveTrace: FlowLiveTraceState;
+  codeFlowCommitDepth: number; codeFlowCardSynced: { ownerKey: string; source: string } | null;
 }
 // A colour being chosen for a part (openColorPicker): the part and its work, the field, the value it had and the one
 // chosen (none: clear), its hue, saturation and value, whether the hex typed is wrong or still being made, and the press
@@ -392,6 +410,7 @@ export interface AppRunCalls {
   runAssetImport: (label: string, work: () => Promise<unknown>, onError?: (e: unknown) => void) => Promise<boolean | undefined>;
   bridge: () => RuntimeUi; flushRuntimePaint: () => void; updateRunState: () => void;
   showFailureDetails: (id?: number | null) => void;
+  syncFlowTrace: () => void; applyScrubHighlight: (highlight: FlowTraceHighlight | null) => void;
 }
 // The calls 11-app-tools.ts offers the parts after it.
 export interface AppToolsCalls {
@@ -465,4 +484,5 @@ export interface AppToolsCalls {
   readCallableDraft: () => Pick<CallableDraft, 'ownerId' | 'type' | 'name' | 'source' | 'editId' | 'callPhrase'> & { args: string[] };
   allowResourceDelete: (key: string, root: HTMLElement, removedOwner?: string | null) => boolean;
   previewSound: (snd: Pick<Sound, 'assetId'>) => Promise<void>;
+  resetFlowLiveTrace: () => void;
 }

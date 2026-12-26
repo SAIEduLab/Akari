@@ -16,6 +16,10 @@
     {
       "change": "rewritten-test:audit/tests/child-ux.mjs",
       "reason": "Compare the synthetic provenance negative controls in staticControls, matrix, and language against fixed run '00000000001' and attempt '1' so local runs and attempt >= 2 reruns produce the recorded child-ux refusal details."
+    },
+    {
+      "change": "version:2.1.0",
+      "reason": "Raised product release to 2.1.0 with structured flow block presentation, layered code editing, and runtime execution trace visualization."
     }
   ],
   "allowances": [

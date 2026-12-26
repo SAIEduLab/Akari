@@ -55,6 +55,19 @@ export interface FlowView {
   // 答え: the answer to the last question, or what the last extension command gave back.
   createdCopies?: PartValue[]; lastAnswer?: RuntimeValue;
 }
+// What a run tells the live trace about a branch, loop turn, scalar update or signal.
+export interface ControlTraceEvent {
+  kind: 'branch' | 'loop' | 'var' | 'broadcast';
+  outcome?: boolean;
+  iteration?: number;
+  total?: number | null;
+  varName?: string;
+  beforeText?: string;
+  afterText?: string;
+  message?: string;
+  waiting?: boolean;
+  evalShort?: string;
+}
 // What a runtime calls on the screen that shows it (the editor's stage view, the exported player); each may be left out.
 export interface RuntimeUi {
   render?(): void; renderMonitor?(): void; state?(): void; allStopped?(): void;
@@ -63,6 +76,7 @@ export interface RuntimeUi {
   ask?(question: string, answer: (text: string) => void): void; closeQuestion?(): void;
   penLine?(x1: number, y1: number, x2: number, y2: number, color: string, size: number): void; penClear?(): void; stamp?(runtimeId: string): void;
   beforeStatement?(flow: Task, node: Statement): void; afterStatement?(flow: Task, node: Statement): void;
+  onControlTrace?(flow: Task, node: Statement, event: ControlTraceEvent): void;
   continuousStep?(entry: unknown): void; runtimeError?(flow: Task, error: RuntimeError): void;
 }
 // A box on the screen (bottom is the smaller たてのばしょ) and its centre.

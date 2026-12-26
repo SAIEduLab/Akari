@@ -46,6 +46,9 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
     if(appVars.statusEmptyWorkHint && appVars.statusMessage!==initialHint)appCalls.setStatus(initialHint, true);
     // The コード／ブロック toggle is shown at every level: where it cannot switch (はじめて, a 名人 work) a press says why.
     if(appVars.mainEditor.session)appRedraw.bindingModeToggle(appVars.mainEditor);
+    if (appVars.codeFlowCommitDepth === 0)
+      appVars.codeFlow?.syncLevel(document.body.dataset.uiLevel || appVars.baseUiLevel, meijin);
+    appVars.flowRuntime?.onUiLevelChange();
     return before!==undefined&&before!==document.body.dataset.uiLevel;
   }
   function tutorialRefresh() {
@@ -514,12 +517,24 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
         return switchEditorMode(binding, mode);
       }
       appCalls.captureEditorView(binding);
+      const draftAnchor = binding === appVars.mainEditor && session.mode === 'blocks' && mode === 'code'
+        ? binding.view?.getFlowAnchor() ?? null
+        : null;
       appCalls.rememberEditorMode(binding.kind, mode); session.mode = mode;
       session.pendingEdit = session.blockDraft.pending;
       if (mode === 'code') binding.textarea.value = session.blockDraft.codeSource ?? session.blockDraft.source;
       appRedraw.editorBinding(binding);
-      if (mode === 'code') binding.textarea.focus({ preventScroll: true });
-      else binding.view!.focus?.({ id: session.blockSelection });
+      if (mode === 'code') {
+        binding.textarea.focus({ preventScroll: true });
+        if (binding === appVars.mainEditor && appVars.codeFlow) {
+          appVars.codeFlow.refresh();
+          const draftLine = draftAnchor?.parentLine ?? draftAnchor?.line;
+          if (draftLine) appVars.codeFlow.scrollToAnchor(draftLine, { preferParent: true });
+        }
+      } else {
+        binding.view!.focus?.({ id: session.blockSelection });
+        if (binding === appVars.mainEditor) binding.view?.anchorParentHeading({ id: session.blockSelection });
+      }
       return true;
     }
     if (binding === appVars.mainEditor && appVars.sourceOverviewOpen) {
@@ -533,6 +548,10 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
     if (['PREPARING', 'IMPORTING'].includes(appVars.appState) || !flushEditor(binding)) return false;
     appCalls.captureEditorView(binding);
     const session = appCalls.getEditorSession(binding);
+    const blockAnchor = binding === appVars.mainEditor && session.mode === 'blocks' && mode === 'code'
+      ? binding.view?.getFlowAnchor() ?? null
+      : null;
+    let codeAnchorY: number | null = null;
     let focusLine: number | null = null;
     if (mode === 'blocks' && !session.syntaxAst)
       return showEditorFailure(binding, '書き方の まちがいを コードで 直して ください');
@@ -556,6 +575,10 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
               .replace(/\r\n?/g, '\n')
               .slice(0, session.codeSelection?.start || 0)
               .split('\n').length;
+      if (binding === appVars.mainEditor && appVars.el.editor.clientWidth) {
+        const metric = appCalls.wrappedCodeLines().lines[line - 1];
+        if (metric) codeAnchorY = metric.top - binding.textarea.scrollTop;
+      }
       focusLine = line;
       // (a source that reads is drawn as blocks)
       const index = buildBlockIndex(session.blockView!);
@@ -601,9 +624,13 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
     appCalls.rememberEditorMode(binding.kind, mode);
     session.mode = mode;
     appRedraw.editorBinding(binding);
-    if (mode === 'blocks') binding.view!.focus?.({ id: session.blockSelection, line: focusLine });
-    else {
+    if (mode === 'blocks') {
+      binding.view!.focus?.({ id: session.blockSelection, line: focusLine });
+      if (binding === appVars.mainEditor)
+        binding.view?.anchorParentHeading({ id: session.blockSelection, line: focusLine }, codeAnchorY);
+    } else {
       let selection = session.codeSelection || { start: 0, end: 0 };
+      let switchedCodeLine: number | null = null;
       if (
         session.blockSelectionLocation ||
         session.codeOriginRevision !== session.sourceRevision ||
@@ -625,6 +652,7 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
                 ? session.blockSelectionLocation.line
                 : location.sourceSpan.startLine,
             start = lines.slice(0, line - 1).reduce((n, s) => n + s.length + 1, 0);
+          switchedCodeLine = line;
           const point = session.blockSelectionLocation || !location.surface?.range ? start :
             session.sourceText.slice(0, location.surface.range.start).replace(/\r\n?/g, '\n').length;
           selection = { start:point, end:point };
@@ -640,6 +668,19 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
         selection.direction || 'none',
       );
       binding.textarea.focus({ preventScroll: true });
+      if (binding === appVars.mainEditor && appVars.codeFlow) {
+        appVars.codeFlow.refresh();
+        const anchorLine = blockAnchor?.parentLine ?? blockAnchor?.line ?? switchedCodeLine;
+        if (anchorLine) {
+          const ratio = blockAnchor?.top != null
+            ? blockAnchor.top / Math.max(120, binding.textarea.clientHeight || 300)
+            : undefined;
+          appVars.codeFlow.scrollToAnchor(anchorLine, {
+            preferParent: true,
+            ...(ratio !== undefined ? { viewportOffsetRatio: ratio } : {}),
+          });
+        }
+      }
     }
     return true;
   }
@@ -779,6 +820,8 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
     if (fp === appVars.lastObservedFingerprint) return;
     appVars.lastObservedFingerprint = fp;
     appVars.keptFail = null;
+    appVars.flowRuntime?.onEditMutated();
+    appCalls.resetFlowLiveTrace();
     // An edit is a new action: the result of the one before (開いたよ, ほぞんしたよ, からっぽの 作品 …) goes away unless
     // this edit says something itself. A mistake that is still there stays (editorFailureStatus).
     const serial = appVars.statusSerial;
@@ -802,6 +845,7 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
     appVars.recoveryEpoch++;
     validateAssetReferences(e.project, new AssetStore(e.assets));
     appCalls.disposeRuntime();
+    appVars.flowRuntime?.onEditMutated();
     appCalls.revokeDesignUrls();
     appVars.project = cloneDesignProject(e.project);
     appVars.assetStore = new AssetStore(e.assets);
@@ -1650,6 +1694,7 @@ export function createAppServices(appVars: AppVars, appCalls: AppToolsCoreCalls 
     appCalls.closeEditingModals();
     clearCallable();
     appCalls.disposeRuntime();
+    appVars.flowRuntime?.onEditMutated();
     appCalls.revokeDesignUrls();
     appVars.project=nextProject;
     appVars.workspaceIdentity++;

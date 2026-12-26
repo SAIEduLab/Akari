@@ -87,6 +87,19 @@ export function createAppDrawing(appVars: AppVars, appCalls: AppToolsCoreCalls &
         if(allowed&&!['tutorialExit','stopBtn','pauseBtn','continueBtn'].includes(n.id))n.classList.add('tutorial-target');
       }
   }
+  function refreshCodeFlowSafely() {
+    if (!appVars.codeFlow || appVars.codeFlowCommitDepth > 0) return;
+    const active = document.activeElement;
+    const inCard = appVars.codeFlow.isCardMode() && active instanceof Element && active.matches('[data-code-card-input="true"]');
+    if (
+      inCard &&
+      appVars.codeFlowCardSynced &&
+      appVars.codeFlowCardSynced.ownerKey === appCalls.bindingOwner(appVars.mainEditor) &&
+      appVars.codeFlowCardSynced.source === appVars.el.editor.value
+    )
+      return;
+    appVars.codeFlow.refresh();
+  }
   function renderEditorBinding(binding: EditorBinding) {
     const session = appCalls.getEditorSession(binding),
       draft = binding.kind === 'draft',
@@ -125,6 +138,7 @@ export function createAppDrawing(appVars: AppVars, appCalls: AppToolsCoreCalls &
       binding.view!.render();
       const mark = appVars.activeLoc || appVars.keptFail;
       binding.view!.highlight(!draft && mark?.key === session.ownerKey ? mark : null);
+      if (!draft && (appVars.flowLiveTrace.active || appVars.flowLiveTrace.scrubHighlight)) appCalls.syncFlowTrace();
     } else if (!session.pendingEdit && !appVars.composingEditors.has(binding.textarea)) {
       if (binding.textarea.value !== session.sourceText.replace(/\r\n?/g, '\n'))
         binding.textarea.value = session.sourceText;
@@ -136,6 +150,8 @@ export function createAppDrawing(appVars: AppVars, appCalls: AppToolsCoreCalls &
       }
     }
     binding.renderedOwner = session.ownerKey;
+    if (!draft && !blocks && !appVars.sourceOverviewOpen) refreshCodeFlowSafely();
+    else if (!draft) appVars.codeFlow?.closeGateDrawer();
     if (!draft && appVars.sourceOverviewOpen) renderSourceOverview();
     // The 自分で作ったブロック editor's code view says its first notice under the code too (its block view marks the block).
     if (draft) {
@@ -1042,7 +1058,10 @@ export function createAppDrawing(appVars: AppVars, appCalls: AppToolsCoreCalls &
       if (top < appVars.el.editor.scrollTop || top > appVars.el.editor.scrollTop + appVars.el.editor.clientHeight - 22)
         appVars.el.editor.scrollTop = Math.max(0, top - Math.floor(appVars.el.editor.clientHeight / 3));
       appVars.el.gutter.scrollTop = appVars.el.editor.scrollTop;
+      appVars.codeFlow?.syncScroll();
     }
+    if (!appVars.flowRuntime?.isScrubbing() && (appVars.flowLiveTrace.active || appVars.flowLiveTrace.scrubHighlight))
+      appCalls.syncFlowTrace();
   }
   function refreshEditor() {
     if (!appVars.mainEditor.view) return;
