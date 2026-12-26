@@ -1,7 +1,12 @@
 import { MEIJIN_OWNER } from './02-language-contracts.ts';
 import type { AppRedraw, AppRunCalls, AppServicesCalls, AppToolsCalls, AppToolsCoreCalls, AppVars, PageControl } from '../types/app.d.ts';
+import type { BlockFlowTrace, FlowBranchTrace, FlowLoopTrace } from '../types/block-view.d.ts';
+import type { CodeFlowRuntimeTrace } from './11-code-flow.ts';
+import type { FlowTraceHighlight } from './11-flow-runtime.ts';
 import type { RuntimeValue } from '../types/runtime.d.ts';
-import type { RuntimeUi } from '../types/run.d.ts';
+import type { ControlTraceEvent, RuntimeUi } from '../types/run.d.ts';
+import type { Task } from '../types/scheduler.d.ts';
+import type { Expression, Statement } from '../types/syntax.d.ts';
 
 // ────────────────────────────────────────────────────────────────────────
 // 11 — Application run: the work while it runs or takes in pictures and sounds (the controls locked, the state shown),
@@ -12,6 +17,228 @@ import type { RuntimeUi } from '../types/run.d.ts';
 // it shares, appCalls the functions it offers the files after it and those it calls from the files before it,
 // appRedraw the redraw slots it calls (the drawing fills them).
 export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & AppToolsCalls & AppServicesCalls, appRedraw: AppRedraw): asserts appCalls is AppToolsCoreCalls & AppToolsCalls & AppServicesCalls & AppRunCalls {
+  function resolvedTraceKey(rawKey: string) {
+    return appVars.compiled?.items?.find((item) => item.key === rawKey)?.documentKey || rawKey;
+  }
+  function outerLoopOf(task: Task, node: Statement): { iteration: number; total: number | null } | null {
+    for (let i = task.execStack.length - 1; i >= 0; i--) {
+      const frame = task.execStack[i];
+      if (frame.type === 'callBoundary') break;
+      if (frame.type === 'repeatCount' && frame.node !== node) {
+        const total = frame.total ?? null;
+        return { iteration: total !== null ? Math.max(1, total - frame.remaining) : 1, total };
+      }
+      if ((frame.type === 'while' || frame.type === 'until' || frame.type === 'forever') && frame.node !== node)
+        return { iteration: frame.iteration ?? 1, total: null };
+      if (frame.type === 'foreach' && frame.node !== node)
+        return { iteration: Math.max(1, frame.index), total: frame.values.length };
+    }
+    return null;
+  }
+  function resetTraceMapsForKey(ownerKey: string) {
+    const trace = appVars.flowLiveTrace;
+    trace.key = ownerKey;
+    trace.branchOutcomes.clear();
+    trace.branches.clear();
+    trace.loops.clear();
+    trace.varDeltas.clear();
+    trace.evalNotes.clear();
+    trace.lineHits.clear();
+  }
+  function recordStatementTrace(task: Task, node: Statement) {
+    const loc = appCalls.sourceLocation(task, node),
+      ownerKey = resolvedTraceKey(loc.key),
+      trackedId = appVars.flowRuntime?.getTrackedTaskId() ?? null,
+      trace = appVars.flowLiveTrace;
+    const isTracked = !trackedId || task.taskId === trackedId;
+    if (trace.key !== ownerKey) {
+      if (!isTracked) return;
+      resetTraceMapsForKey(ownerKey);
+    }
+    trace.lineHits.set(loc.line, (trace.lineHits.get(loc.line) || 0) + 1);
+    if (isTracked) {
+      trace.active = true;
+      trace.activeLine = loc.line;
+    }
+  }
+  function shortTraceValue(val: RuntimeValue | undefined): string | null {
+    if (val === undefined) return null;
+    if (typeof val === 'string') return `「${val.length > 10 ? val.slice(0, 10) + '…' : val}」`;
+    if (typeof val === 'number') return String(val);
+    if (typeof val === 'boolean') return val ? '○' : '✕';
+    if (!Array.isArray(val) && 'magnitude' in val) return `${val.magnitude}${val.unit || ''}`;
+    return null;
+  }
+  function sampleConditionOperand(task: Task, expr: Expression): string | null {
+    if (expr.kind === 'SensorRead' && expr.sensor === '答え') {
+      const shown = shortTraceValue(task.lastAnswer);
+      return shown !== null ? `答え=${shown}` : null;
+    }
+    if (expr.kind === 'VariableRead') {
+      for (let i = task.callFrames.length - 1; i >= 0; i--) {
+        const frame = task.callFrames[i];
+        if (frame.locals.has(expr.name)) {
+          const shown = shortTraceValue(frame.locals.get(expr.name));
+          return shown !== null ? `${expr.name}=${shown}` : null;
+        }
+        if (frame.args.has(expr.name)) {
+          const shown = shortTraceValue(frame.args.get(expr.name));
+          return shown !== null ? `${expr.name}=${shown}` : null;
+        }
+      }
+      const rt = appVars.runtime,
+        actor = rt?.actor(task.subject?.runtimeId || task.runtimeId),
+        val = actor?.vars.has(expr.name)
+          ? actor.vars.get(expr.name)
+          : rt?.projectVars.has(expr.name)
+            ? rt.projectVars.get(expr.name)
+            : undefined;
+      const shown = shortTraceValue(val);
+      return shown !== null ? `${expr.name}=${shown}` : null;
+    }
+    if (expr.kind === 'BuiltinCall' && expr.name === '数' && expr.args.length === 1)
+      return sampleConditionOperand(task, expr.args[0]);
+    if (expr.kind === 'ActorQualifiedRead')
+      return sampleConditionOperand(task, expr.value);
+    return null;
+  }
+  function friendlyBranchEval(task: Task, node: Statement, outcome: boolean): string {
+    const mark = outcome ? '✓' : '✕';
+    if (node.kind === 'IfStatement' || node.kind === 'RepeatWhile' || node.kind === 'RepeatUntil') {
+      const cond = node.condition;
+      if (cond.kind === 'CompareExpression') {
+        const sample = sampleConditionOperand(task, cond.left) ?? sampleConditionOperand(task, cond.right);
+        if (sample) return `${sample} ${mark}`;
+      }
+    }
+    return outcome ? 'あてはまる ✓' : 'そうでない ✕';
+  }
+  function recordControlTrace(task: Task, node: Statement, event: ControlTraceEvent) {
+    const trackedId = appVars.flowRuntime?.getTrackedTaskId() ?? null;
+    if (trackedId && task.taskId !== trackedId) return;
+    const loc = appCalls.sourceLocation(task, node),
+      ownerKey = resolvedTraceKey(loc.key),
+      trace = appVars.flowLiveTrace;
+    if (trace.key !== ownerKey) resetTraceMapsForKey(ownerKey);
+    trace.active = true;
+    trace.activeLine = loc.line;
+    if (event.kind === 'branch' && typeof event.outcome === 'boolean') {
+      trace.branchOutcomes.set(loc.line, event.outcome);
+      const prev = trace.branches.get(loc.line),
+        thenHits = (prev?.thenHits || 0) + (event.outcome ? 1 : 0),
+        elseHits = (prev?.elseHits || 0) + (event.outcome ? 0 : 1),
+        evalLabel = friendlyBranchEval(task, node, event.outcome);
+      trace.branches.set(loc.line, {
+        outcome: event.outcome,
+        thenHits,
+        elseHits,
+        evalShort: evalLabel,
+        closedBranch: event.outcome ? (elseHits === 0 ? 'elseBody' : null) : thenHits === 0 ? 'thenBody' : null,
+      });
+      trace.evalNotes.set(loc.line, evalLabel);
+    } else if (event.kind === 'loop' && typeof event.iteration === 'number') {
+      const outer = outerLoopOf(task, node);
+      trace.loops.set(loc.line, {
+        iteration: event.iteration,
+        total: event.total ?? null,
+        ...(outer ? { outerIteration: outer.iteration, outerTotal: outer.total } : {}),
+      });
+    } else if (event.kind === 'var' && event.varName) {
+      trace.varDeltas.set(loc.line, {
+        name: event.varName,
+        beforeText: event.beforeText ?? '',
+        afterText: event.afterText ?? '',
+      });
+    } else if (event.kind === 'broadcast' && event.message) {
+      trace.evalNotes.set(loc.line, event.waiting ? `合図「${event.message}」を まつ` : `合図「${event.message}」`);
+    }
+  }
+  function syncFlowTrace() {
+    const trace = appVars.flowLiveTrace,
+      scrub = trace.scrubHighlight;
+    if (scrub) {
+      const ownerKey = resolvedTraceKey(scrub.key),
+        sameKey = trace.key === ownerKey;
+      const evalNotes = new Map<number, string>(sameKey ? trace.evalNotes : []);
+      if (scrub.summary) evalNotes.set(scrub.line, scrub.summary);
+      const loopProgress = new Map<number, { readonly iteration: number; readonly total: number | null }>();
+      if (sameKey) for (const [ln, lp] of trace.loops) loopProgress.set(ln, { iteration: lp.iteration, total: lp.total ?? null });
+      const codeTrace: CodeFlowRuntimeTrace = {
+        activeLine: scrub.line,
+        key: ownerKey,
+        branchOutcomes: sameKey ? new Map<number, boolean>(trace.branchOutcomes) : new Map<number, boolean>(),
+        loopProgress,
+        varDeltas: sameKey
+          ? new Map<number, { readonly name: string; readonly beforeText: string; readonly afterText: string }>(trace.varDeltas)
+          : new Map<number, { readonly name: string; readonly beforeText: string; readonly afterText: string }>(),
+        evalNotes,
+      };
+      appVars.codeFlow?.applyRuntimeTrace(codeTrace);
+      const loopsObj: Record<string, FlowLoopTrace> = {};
+      const odometersObj: Record<string, FlowLoopTrace> = {};
+      const branchesObj: Record<string, FlowBranchTrace> = {};
+      const hitsObj: Record<string, number> = {};
+      if (sameKey) {
+        for (const [ln, lp] of trace.loops) {
+          loopsObj[String(ln)] = lp;
+          if (lp.outerIteration != null) odometersObj[String(ln)] = lp;
+        }
+        for (const [ln, br] of trace.branches) branchesObj[String(ln)] = br;
+        for (const [ln, count] of trace.lineHits) hitsObj[String(ln)] = count;
+      }
+      const blockTrace: BlockFlowTrace = {
+        active: true,
+        ownerKey,
+        activeLine: scrub.line,
+        loops: loopsObj,
+        branches: branchesObj,
+        odometers: odometersObj,
+        lineHits: hitsObj,
+        pinnedLabel: trace.pinnedLabel,
+      };
+      appVars.mainEditor.view?.applyFlowTrace(blockTrace);
+      return;
+    }
+    if (!trace.active || !trace.key) {
+      appVars.codeFlow?.applyRuntimeTrace(null);
+      appVars.mainEditor.view?.applyFlowTrace(null);
+      return;
+    }
+    const loopProgress = new Map<number, { readonly iteration: number; readonly total: number | null }>();
+    for (const [ln, lp] of trace.loops) loopProgress.set(ln, { iteration: lp.iteration, total: lp.total ?? null });
+    appVars.codeFlow?.applyRuntimeTrace({
+      activeLine: trace.activeLine,
+      key: trace.key,
+      branchOutcomes: new Map<number, boolean>(trace.branchOutcomes),
+      loopProgress,
+      varDeltas: new Map(trace.varDeltas),
+      evalNotes: new Map(trace.evalNotes),
+    });
+    const loopsObj: Record<string, FlowLoopTrace> = {};
+    const odometersObj: Record<string, FlowLoopTrace> = {};
+    for (const [ln, lp] of trace.loops) {
+      loopsObj[String(ln)] = lp;
+      if (lp.outerIteration != null) odometersObj[String(ln)] = lp;
+    }
+    const branchesObj: Record<string, FlowBranchTrace> = {};
+    for (const [ln, br] of trace.branches) branchesObj[String(ln)] = br;
+    const hitsObj: Record<string, number> = {};
+    for (const [ln, count] of trace.lineHits) hitsObj[String(ln)] = count;
+    appVars.mainEditor.view?.applyFlowTrace({
+      active: true,
+      ownerKey: trace.key,
+      activeLine: trace.activeLine,
+      loops: loopsObj,
+      branches: branchesObj,
+      odometers: odometersObj,
+      lineHits: hitsObj,
+      pinnedLabel: trace.pinnedLabel,
+    });
+  }
+  function applyScrubHighlight(highlight: FlowTraceHighlight | null) {
+    appVars.flowLiveTrace.scrubHighlight = highlight;
+    syncFlowTrace();
+  }
   function updateEditingLock() {
     const locked = appCalls.modelLocked();
     if (locked && appVars.colorEdit) appCalls.closeColorPicker();
@@ -112,6 +339,7 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
   }
   function showFailureDetails(id: number | null = null) {
     appCalls.closeRuntimeInspector();
+    appVars.flowRuntime?.onInspectorChange(false);
     const records = appVars.scheduler?.errorRecords || [];
     if (!records.length) return;
     // (records are a run's)
@@ -152,7 +380,10 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
       appRedraw.components();
     }
     if (flags & 2) appRedraw.monitor();
-    if (flags & 4) appRedraw.executionLocation();
+    if (flags & 4) {
+      appRedraw.executionLocation();
+      if (!appVars.flowRuntime?.isScrubbing()) syncFlowTrace();
+    }
     // A flow ended or the run state changed (flag 2): the run may have ended by itself. A pause (stepping, or a stop by
     // an error) is not an end; the run ends there when it goes on and nothing is left. While nothing goes on but an
     // input can start a body again, the status says which input. After the end a body that starts again (on a touch,
@@ -174,7 +405,10 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
     appVars.runFinished = true;
     appVars.runHint = '';
     appVars.appState = 'RUNNING';
-    if (appVars.inspectorNodes.length) appCalls.closeRuntimeInspector();
+    if (appVars.inspectorNodes.length) {
+      appCalls.closeRuntimeInspector();
+      appVars.flowRuntime?.onInspectorChange(false);
+    }
     appVars.activeLoc = null;
     appVars.stageView.keepBubbles();
     appRedraw.runStrip();
@@ -190,6 +424,15 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
   function bridge(): RuntimeUi {
     let speechValue: RuntimeValue | undefined;
     const tutorialRunEpoch=appVars.tutorial?.epoch,bridgeGeneration=appVars.generationToken;
+    const runtimeInstance = appVars.runtime;
+    if (runtimeInstance) {
+      const origReset = runtimeInstance.reset.bind(runtimeInstance);
+      runtimeInstance.reset = (seed: number) => {
+        origReset(seed);
+        appCalls.resetFlowLiveTrace();
+        appVars.flowRuntime?.onRunStart(seed);
+      };
+    }
     return {
       render: () => requestRuntimePaint(3),
       // 作品を全部止める: every body, rule and sound has stopped and no input starts a body; the run screen keeps the
@@ -209,6 +452,7 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
         flushRuntimePaint();
         const value = speechValue; speechValue = undefined;
         appVars.stageView.showBubble(rid, text, value, controlled);
+        appVars.flowRuntime?.onSpeech(rid, String(text));
         // (a trace is kept only while the guide is: they begin and end together, and nothing speaks between)
         if(appVars.tutorialTrace&&tutorialRunEpoch===appVars.tutorial?.epoch&&bridgeGeneration===appVars.generationToken&&rid===appVars.tutorial!.target)appVars.tutorialTrace.speech.push(String(text));
       },
@@ -218,9 +462,19 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
         appCalls.tutorialRecordStatement(task,node,tutorialRunEpoch,bridgeGeneration);
         appVars.activeTaskId = task.taskId;
         appVars.activeLoc = appCalls.sourceLocation(task, node);
+        appVars.flowRuntime?.onBeforeStatement(task, node);
+        recordStatementTrace(task, node);
         requestRuntimePaint(6);
       },
-      afterStatement: () => requestRuntimePaint(6),
+      afterStatement: (task, node) => {
+        appVars.flowRuntime?.onAfterStatement(task, node);
+        requestRuntimePaint(6);
+      },
+      onControlTrace: (task, node, event) => {
+        appVars.flowRuntime?.onControlTrace(task, node, event);
+        recordControlTrace(task, node, event);
+        requestRuntimePaint(4);
+      },
       runtimeError: (task, err) => {
         if(appVars.tutorialTrace&&tutorialRunEpoch===appVars.tutorial?.epoch&&bridgeGeneration===appVars.generationToken)appVars.tutorialTrace.failed=true;
         appVars.runFailed = true;
@@ -243,7 +497,10 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
         appCalls.hideQuestion();
         showFailureDetails(task.failureRecordId);
       },
-      ask: (q, cb) => appCalls.showQuestion(q, cb),
+      ask: (q, cb) => appCalls.showQuestion(q, (answer) => {
+        appVars.flowRuntime?.recordAskInput(answer);
+        cb(answer);
+      }),
       closeQuestion: () => appCalls.hideQuestion(),
       state: updateRunState,
     };
@@ -286,6 +543,7 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
     appCalls.$('#runBtn').disabled = appVars.appState !== 'DESIGN';
     appCalls.$('#stopBtn').disabled = appVars.appState === 'DESIGN' || appVars.appState === 'IMPORTING';
     updateEditingLock();
+    appVars.flowRuntime?.onRunStateChange();
     if (running && !appVars.scheduler!.paused) requestRuntimePaint(2);
   }
   async function runAssetImport(label: string, work: () => Promise<unknown>, onError?: (e: unknown) => void) {
@@ -317,10 +575,12 @@ export function createAppRun(appVars: AppVars, appCalls: AppToolsCoreCalls & App
     }
   }
   Object.assign(appCalls, {
+    applyScrubHighlight,
     bridge,
     flushRuntimePaint,
     runAssetImport,
     showFailureDetails,
+    syncFlowTrace,
     updateRunState,
   } satisfies AppRunCalls);
 }

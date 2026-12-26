@@ -114,6 +114,24 @@ export interface PendingPan {
 }
 export interface ViewPoint { x: number; y: number }
 
+// Flow presentation types for structured block control tracks, branching, soft types and runtime trace projection.
+export type FlowPhase = 'ring' | 'tree' | 'trigger';
+export type FlowBranchLayout = 'lanes' | 'stack';
+export type FlowSoftType = 'number' | 'text' | 'condition' | 'any';
+export interface FlowLoopTrace {
+  iteration: number; total?: number | null; outerIteration?: number | null; outerTotal?: number | null;
+}
+export interface FlowBranchTrace {
+  outcome?: boolean | null; thenHits: number; elseHits: number; evalShort?: string;
+  closedBranch?: 'thenBody' | 'elseBody' | null;
+}
+export interface BlockFlowTrace {
+  active: boolean; ownerKey?: string | null; activeLine?: number | null; activeNodeId?: string | null;
+  loops?: Record<string, FlowLoopTrace>; branches?: Record<string, FlowBranchTrace>;
+  odometers?: Record<string, FlowLoopTrace>; lineHits?: Record<string, number>; pinnedLabel?: string | null;
+}
+export interface FlowAnchorInfo { line: number | null; parentLine: number | null; top: number | null }
+
 // The state the view shares with its parts, assigned by createBlockEditorView at its top level. The calls it makes while
 // it assigns it (E, button, listen, and render at its end) read only what is assigned already (a browser run with the
 // bag as a Proxy found no other read: FILLED_BAGS).
@@ -158,6 +176,11 @@ export interface ViewVars {
   controlPress: { id: number; x: number; y: number; handle: BlockHandle; control: PressedControl; picker?: boolean } | null;
   dragReason: HTMLElement | null; dropNote: HTMLElement | null; dropNoteTimer: ReturnType<typeof setTimeout> | null;
   fontStyleObserver: MutationObserver | null;
+  flowActionDock: HTMLElement; flowGateDrawer: HTMLElement;
+  flowLayoutFreeze: Map<string, FlowBranchLayout>; flowLayoutOverride: Map<string, FlowBranchLayout>;
+  flowGateNodeId: string | null; flowTrace: BlockFlowTrace | null; flowDockMenuOpen: boolean;
+  flowActorColors: Map<string, string>; flowMultiActor: boolean;
+  flowPulseTimer: ReturnType<typeof setTimeout> | null;
 }
 // The events the view listens for (on its elements, the document, the window and the page's fonts), and what an
 // element's attributes are set from (null and undefined set none).
@@ -284,6 +307,25 @@ export interface ViewEditingCalls {
   dragCandidate: (event: ScreenPoint) => HTMLElement | null;
   showDragReason: (text: string) => void; showDropNote: (text: string, x: number, y: number) => void;
   cancelDrag: (options?: { animate?: boolean }) => void;
+}
+// The calls 10-flow-blocks.ts offers the parts after it: structured control tracks, adaptive branching, bottom dock,
+// inline condition gate drawer, soft types, number-line helper and runtime trace projection.
+export interface ViewFlowCalls {
+  initFlowChrome: () => void;
+  prepareFlowTree: () => void;
+  enhanceFlowNode: (node: BlockTree, schema: BlockSchema, info: BlockIndexEntry, box: HTMLElement, content: HTMLElement, main: HTMLElement) => void;
+  enhanceFlowSlot: (slotEl: HTMLElement, child: BlockTree | null | undefined) => void;
+  enhanceFlowBodies: (node: BlockTree, schema: BlockSchema, content: HTMLElement, bodies: { key: string; el: HTMLElement }[]) => void;
+  syncFlowAfterRender: () => void;
+  syncFlowSelection: () => void;
+  syncFlowGeometry: () => void;
+  onFlowFocusIn: (target: Element | null) => void;
+  onFlowFocusOut: (target: Element | null, next: Element | null) => void;
+  handleFlowKeydown: (event: KeyboardEvent) => boolean;
+  applyFlowTrace: (trace: BlockFlowTrace | null) => void;
+  anchorParentHeading: (location?: ViewPlace | number | null, viewportY?: number | null) => FlowAnchorInfo;
+  getFlowAnchor: () => FlowAnchorInfo;
+  destroyFlow: () => void;
 }
 // The calls 10-view-drawing.ts offers the view: drawing the view again, a press that may carry a block and the press
 // that carries it, the place a carried block would go and the scroll at the edges, the field focused, a field typed

@@ -20,6 +20,10 @@
     {
       "change": "fewer-checks:audit/suites/runEditorCoreTests.js",
       "reason": "Split runEditorCoreTests into runEditorCoreTests and runEditorCoreTests2; every moved test and assertion runs in runEditorCoreTests2."
+    },
+    {
+      "change": "version:2.1.0",
+      "reason": "Raised product release to 2.1.0 with structured flow block presentation, layered code editing, and runtime execution trace visualization."
     }
   ],
   "allowances": [

@@ -351,6 +351,10 @@ export function createViewBase(viewVars: ViewVars, viewCalls: object, viewRedraw
       el.style.top = (parseFloat(cs.top) || 0) + (y - r.top) / viewVars.zoom + 'px';
     };
     for (const el of [head, slotHead]) if (el) { el.style.left = el.style.top = el.style.transform = el.style.maxWidth = ''; }
+    for (const stale of viewVars.world.querySelectorAll<HTMLElement>('.blockui-tools-under')) {
+      stale.classList.remove('blockui-tools-under');
+      stale.style.removeProperty('--flow-under-gap');
+    }
     box?.classList.remove('blockui-tools-above');
     const showsSlotHead = !!slotHead?.getClientRects().length,
       inline = !!editing && showsSlotHead && slot!.contains(editing) && sizeEditingField(editing, slotHead!.getBoundingClientRect().width);
@@ -402,6 +406,11 @@ export function createViewBase(viewVars: ViewVars, viewCalls: object, viewRedraw
       const left = Math.max(room.left + 8, Math.min(above.left, room.left + viewVars.workspace.clientWidth - 8 - above.width));
       head!.style.maxWidth = Math.max(120, room.left + viewVars.workspace.clientWidth - 8 - left) / viewVars.zoom + 'px';
       moveTo(head!, left, under);
+      if (box!.classList.contains('blockui-statement')) {
+        const hr = head!.getBoundingClientRect();
+        box!.style.setProperty('--flow-under-gap', Math.max(42, Math.ceil((hr.height + 8) / viewVars.zoom) + 4) + 'px');
+        box!.classList.add('blockui-tools-under');
+      }
     };
     // The first of the places that covers nothing, else the one that covers the least.
     const bestOf = (spots: number[][], w: number, h: number, own: (Element | null | undefined)[]) => {

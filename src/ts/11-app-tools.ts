@@ -443,8 +443,27 @@ export function createAppTools(appVars: AppVars, appCalls: AppToolsCoreCalls, ap
     n.textContent = text;
     n.style.display = text ? 'block' : 'none';
   }
+  function resetFlowLiveTrace() {
+    const trace = appVars.flowLiveTrace;
+    trace.active = false;
+    trace.key = null;
+    trace.activeLine = null;
+    trace.scrubHighlight = null;
+    trace.branchOutcomes.clear();
+    trace.branches.clear();
+    trace.loops.clear();
+    trace.varDeltas.clear();
+    trace.evalNotes.clear();
+    trace.lineHits.clear();
+    trace.pinnedLabel = null;
+    appVars.codeFlow?.applyRuntimeTrace(null);
+    appVars.mainEditor.view?.applyFlowTrace(null);
+  }
   function disposeRuntime() {
     appCalls.closeRuntimeInspector();
+    appVars.flowRuntime?.onInspectorChange(false);
+    appVars.flowRuntime?.onRunStop();
+    resetFlowLiveTrace();
     appCalls.$('#listRepairPanel')?.remove();
     appVars.generationToken++;
     appVars.stageView.clear();
@@ -738,6 +757,7 @@ export function createAppTools(appVars: AppVars, appCalls: AppToolsCoreCalls, ap
     }
     appVars.el.gutter.appendChild(space);
     appVars.el.gutter.scrollTop = appVars.el.editor.scrollTop;
+    appVars.codeFlow?.syncScroll();
   }
   function sourceLocation(task: Task, node: Statement | null, error: RuntimeError | null = null): RunLocation {
     const frame = task.callFrames[task.callFrames.length - 1],
@@ -1334,6 +1354,7 @@ export function createAppTools(appVars: AppVars, appCalls: AppToolsCoreCalls, ap
     quotedListRepair,
     readCallableDraft,
     rememberEditorMode,
+    resetFlowLiveTrace,
     resetHistory,
     restartHint,
     revokeDesignUrls,

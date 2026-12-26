@@ -1,0 +1,697 @@
+/* ── Flow runtime visualization, concurrent mini-score, scrubber, counterfactual trial & split-run layout ── */
+
+.flow-strip-snap {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fff7e6;
+  border: 1.5px solid #9a5b13;
+  color: #4a2800;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body[data-editor-mode] .debugbar #flowSplitToggle,
+.flow-split-toggle {
+  margin-left: auto;
+  min-height: 28px;
+  height: auto;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1.5px solid #4c5a67;
+  background: #f5f8fb;
+  color: #1c2733;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+@media (max-width: 650px), (pointer: coarse) {
+  body[data-editor-mode] .debugbar #flowSplitToggle,
+  .flow-split-toggle {
+    min-height: 40px;
+    padding: 6px 12px;
+    font-size: 13px;
+  }
+}
+
+body[data-editor-mode] .debugbar #flowSplitToggle[aria-pressed="true"],
+.flow-split-toggle[aria-pressed="true"] {
+  background: #1d4e89;
+  border-color: #143763;
+  color: #ffffff;
+}
+
+/* ── 44px Concurrent Mini-Score Strip & Horizon Bar ── */
+.flow-mini-score {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  max-height: 52px;
+  padding: 4px 8px;
+  background: #f8fafc;
+  border-bottom: 1.5px solid #94a3b8;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.flow-mini-score[hidden],
+body.runtime[data-editor-mode] #flowMiniScore[hidden] {
+  display: none !important;
+}
+
+body.runtime[data-editor-mode] .monitor-window #flowMiniScore:not([hidden]),
+body.runtime[data-ui-level="entry"][data-editor-mode] .main > .codewin > #flowMiniScore:not([hidden]),
+body.runtime[data-editor-mode] #runtimeInspector #flowMiniScore:not([hidden]) {
+  display: flex !important;
+}
+
+.flow-mini-score[data-collapsed="true"] {
+  min-height: 40px;
+  max-height: 44px;
+}
+
+.flow-mini-lanes {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: #1e293b;
+}
+
+.flow-mini-lanes:hover,
+.flow-mini-lanes:focus-visible {
+  background: #eef4fa;
+  border-color: #3b6ea5;
+}
+
+.flow-mini-compact-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #1e293b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-lane-row {
+  display: grid;
+  grid-template-columns: minmax(76px, 118px) minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  height: 14px;
+}
+
+.flow-lane-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: #1e293b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-lane-track {
+  display: grid;
+  grid-template-columns: repeat(20, minmax(0, 1fr));
+  gap: 1px;
+  height: 10px;
+  background: #e2e8f0;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.flow-seg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.flow-seg-idle {
+  background: transparent;
+}
+
+.flow-seg-active {
+  background: #1d4e89;
+}
+
+.flow-seg-wait {
+  background: repeating-linear-gradient(
+    -45deg,
+    #cbd5e1,
+    #cbd5e1 2px,
+    #475569 2px,
+    #475569 4px
+  );
+}
+
+.flow-horizon-b1 {
+  background: #60a5fa;
+}
+
+.flow-horizon-b2 {
+  background: #1e3a8a;
+}
+
+.flow-broadcast-bridge {
+  margin-top: 1px;
+  padding-top: 1px;
+  border-top: 2px dotted #9a5b13;
+  font-size: 10px;
+  font-weight: 700;
+  color: #6b3b06;
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-broadcast-wait {
+  border-top-color: #b45309;
+}
+
+.flow-mini-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+#flowMiniScore .flow-mini-switch,
+#flowMiniScore .flow-mini-collapse,
+.flow-mini-switch,
+.flow-mini-collapse {
+  min-height: 40px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1.5px solid #475569;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.flow-task-sheet {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  background: #ffffff;
+  border: 2px solid #334155;
+  border-radius: 0 0 10px 10px;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.22);
+  max-height: 260px;
+  overflow: auto;
+}
+
+.flow-task-sheet[hidden] {
+  display: none !important;
+}
+
+.flow-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: #f1f5f9;
+  border-bottom: 1px solid #cbd5e1;
+  font-size: 13px;
+  color: #0f172a;
+}
+
+#flowMiniScore .flow-sheet-close,
+.flow-sheet-close {
+  min-height: 36px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  border: 1.5px solid #475569;
+  background: #ffffff;
+  color: #0f172a;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.flow-sheet-list {
+  display: flex;
+  flex-direction: column;
+}
+
+#flowMiniScore .flow-sheet-row,
+.flow-sheet-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 12px;
+  border: 0;
+  border-bottom: 1px solid #e2e8f0;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.flow-sheet-row:hover,
+.flow-sheet-row:focus-visible {
+  background: #eff6ff;
+}
+
+.flow-sheet-row-active {
+  background: #dbeafe;
+  font-weight: 700;
+}
+
+.flow-sheet-state {
+  font-size: 12px;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.flow-sheet-more {
+  padding: 8px 12px;
+  font-size: 12px;
+  color: #334155;
+  text-align: center;
+}
+
+/* ── Flow Runtime Panel (inside .monitor-window, sibling of #runtimeMonitor) ── */
+.flow-runtime-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-top: 1.5px solid #cbd5e1;
+  background: #fafcff;
+  color: #0f172a;
+  font-size: 12px;
+}
+
+.flow-runtime-panel[hidden],
+body.runtime[data-editor-mode] #flowRuntimePanel[hidden] {
+  display: none !important;
+}
+
+body.runtime[data-editor-mode] .monitor-window #flowRuntimePanel:not([hidden]) {
+  display: flex !important;
+}
+
+/* Read-only 200-step scrubber */
+.flow-scrubber {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1.5px solid #94a3b8;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.flow-scrubber-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#flowRuntimePanel .flow-scrubber-buttons button,
+.flow-scrubber-buttons button {
+  min-height: 40px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1.5px solid #475569;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.flow-scrubber-buttons button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.flow-scrub-live {
+  background: #1d4e89 !important;
+  border-color: #143763 !important;
+  color: #ffffff !important;
+}
+
+.flow-scrub-info {
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.flow-scrub-readout {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fefce8;
+  border: 1px solid #a16207;
+  color: #422006;
+  line-height: 1.45;
+}
+
+.flow-scrub-vars {
+  margin-top: 4px;
+  font-family: monospace;
+  font-size: 11px;
+  color: #334155;
+  word-break: break-word;
+}
+
+/* Step-only prediction mode */
+.flow-predict-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1.5px solid #1d4e89;
+  border-radius: 8px;
+  background: #eff6ff;
+}
+
+.flow-predict-prompt {
+  font-weight: 700;
+  color: #102a43;
+}
+
+.flow-predict-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#flowRuntimePanel .flow-predict-choices button,
+.flow-predict-choices button {
+  min-height: 40px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  border: 1.5px solid #1d4e89;
+  background: #ffffff;
+  color: #102a43;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+#flowRuntimePanel .flow-predict-choices button[aria-pressed="true"],
+.flow-predict-choices button[aria-pressed="true"] {
+  background: #1d4e89;
+  color: #ffffff;
+}
+
+.flow-predict-feedback {
+  font-weight: 700;
+  color: #102a43;
+}
+
+/* Counterfactual trial sandbox */
+.flow-whatif-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1.5px solid #9a5b13;
+  border-radius: 8px;
+  background: #fffbeb;
+}
+
+.flow-whatif-title {
+  font-weight: 700;
+  color: #4a2800;
+}
+
+.flow-whatif-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#flowRuntimePanel .flow-whatif-pill,
+.flow-whatif-pill {
+  min-height: 40px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1.5px solid #9a5b13;
+  background: #ffffff;
+  color: #4a2800;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.flow-whatif-form {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.flow-whatif-input {
+  flex: 1 1 80px;
+  min-width: 0;
+  min-height: 38px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1.5px solid #64748b;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 13px;
+}
+
+#flowRuntimePanel #flowWhatIfRunBtn,
+.flow-whatif-run {
+  min-height: 40px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1.5px solid #9a5b13;
+  background: #9a5b13;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.flow-whatif-result {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid #d97706;
+}
+
+.flow-whatif-line {
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.flow-whatif-actual {
+  color: #334155;
+}
+
+.flow-whatif-sim {
+  font-weight: 700;
+  color: #102a43;
+}
+
+.flow-whatif-ext-note {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: #6b3b06;
+}
+
+#flowRuntimePanel #flowWhatIfJumpBtn,
+.flow-whatif-jump {
+  margin-top: 4px;
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1.5px solid #1d4e89;
+  background: #1d4e89;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: left;
+}
+
+/* Collapsible change table */
+.flow-var-table-wrap {
+  border: 1.5px solid #94a3b8;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.flow-var-summary {
+  padding: 8px 10px;
+  font-weight: 700;
+  color: #0f172a;
+  cursor: pointer;
+  min-height: 24px;
+}
+
+.flow-var-body {
+  padding: 0 8px 8px;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.flow-var-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.flow-var-table th,
+.flow-var-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: left;
+  color: #0f172a;
+}
+
+.flow-var-table th {
+  background: #f1f5f9;
+  font-weight: 700;
+}
+
+/* ── 1-Click Split-Run Layout (left: body 55%, right: stage 44% + monitor below; zero left-right flip) ── */
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(300px, 1fr);
+  grid-template-rows: minmax(220px, 1fr) minmax(150px, 0.75fr);
+  gap: 10px;
+}
+
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .codewin {
+  display: flex !important;
+  flex-direction: column;
+  grid-column: 1;
+  grid-row: 1 / 3;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .codewin > :not(.debugbar):not(.flow-mini-score):not(#blockEditor):not(.editor-shell) {
+  display: none !important;
+}
+
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .codewin > .debugbar {
+  display: flex;
+  grid-column: auto;
+  grid-row: auto;
+  flex-shrink: 0;
+}
+
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .codewin > #flowMiniScore:not([hidden]) {
+  display: flex !important;
+}
+
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .codewin > #blockEditor:not([hidden]) {
+  display: flex !important;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .codewin > .editor-shell:not([hidden]) {
+  display: grid !important;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+body.runtime.flow-split-run[data-editor-mode="blocks"]:not([data-ui-level="entry"]):not(.stage-enlarged) #blockEditor .blockui-palette,
+body.runtime.flow-split-run[data-editor-mode="blocks"]:not([data-ui-level="entry"]):not(.stage-enlarged) #blockEditor [data-blockui-action="library-toggle"] {
+  display: none !important;
+}
+
+body.runtime.flow-split-run[data-editor-mode="blocks"] #blockEditor .blockui-node-head {
+  display: none !important;
+}
+
+body.runtime.flow-split-run[data-editor-mode="blocks"]:not([data-ui-level="entry"]):not(.stage-enlarged) #blockEditor .blockui-layout {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) #designerWindow,
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .side > #designerWindow {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .side > .monitor-window {
+  display: flex !important;
+  grid-column: 2;
+  grid-row: 2;
+  min-width: 0;
+  min-height: 0;
+}
+
+@media (max-width: 760px) {
+  body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(180px, 0.9fr) minmax(140px, auto) minmax(220px, 1fr);
+    overflow: auto;
+  }
+
+  body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) #designerWindow,
+  body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .side > #designerWindow {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .side > .monitor-window {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  body.runtime.flow-split-run[data-editor-mode]:not([data-ui-level="entry"]):not(.stage-enlarged) .main > .codewin {
+    grid-column: 1;
+    grid-row: 3;
+  }
+}
+
+@media (max-width: 390px) {
+  .flow-lane-row {
+    grid-template-columns: minmax(64px, 92px) minmax(0, 1fr);
+  }
+
+  .flow-whatif-form {
+    flex-direction: column;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-mini-score *,
+  .flow-runtime-panel * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

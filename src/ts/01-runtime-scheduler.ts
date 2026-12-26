@@ -3,7 +3,7 @@ import type { RuntimeModel } from './01-runtime-model.ts';
 import type { EventFilter, Project, RunnableProject } from '../types/project.d.ts';
 import type { CompiledRule, RunnableMeijinDefinition, RunnableItem, RunnableProgram, SyntaxItem } from '../types/compiled.d.ts';
 import type { PartValue, RuntimeValue, ScalarValue, WatchPose } from '../types/runtime.d.ts';
-import type { Actor, Binder, CallFrame, EventContext, FrameSnapshot, RuntimeExpression, RuntimeUi } from '../types/run.d.ts';
+import type { Actor, Binder, CallFrame, ControlTraceEvent, EventContext, FrameSnapshot, RuntimeExpression, RuntimeUi } from '../types/run.d.ts';
 import type { Expression, ForEach, Forever, RepeatCount, RepeatUntil, RepeatWhile, Statement, TargetReference, VariableRead, WaitUntil } from '../types/syntax.d.ts';
 import type { EventDelivery, Value } from '../../extensions/types.d.ts';
 import type { BlockReason, BlockRequest, Continuous, ErrorRecord, Evaluation, ExecFrame, LoopNode, MoveControl, RuleControl, Runtime, RuntimeError, SchedulerFields, ScriptEntry, StackTop, Step, Task, TaskState, TurnMarks, WaitGroup, Watch } from '../types/scheduler.d.ts';
@@ -298,21 +298,11 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
       if (this.tasks.size >= LIMITS.activeTasks)
         throw new AkariError('R413', '同時に 動いて いる 動きが 多すぎます。コピーや 合図を へらして ください');
       const task: Task = {
-        taskId: `task-${++this.seq}`,
-        scriptId,
-        subject: { runtimeId },
-        broadcastGroups: new Map<string, string>(),
-        targetId,
-        runtimeId,
-        eventType,
-        eventContext: { ...eventContext },
-        lastAnswer: '',
-        callFrames: [],
+        taskId: `task-${++this.seq}`, scriptId, subject: { runtimeId },
+        broadcastGroups: new Map<string, string>(), targetId, runtimeId, eventType,
+        eventContext: { ...eventContext }, lastAnswer: '', callFrames: [],
         execStack: [{ type: 'seq', nodes: ast.body, index: 0 }],
-        state: 'READY',
-        waitGroupId,
-        createdSequence: this.seq,
-        error: null,
+        state: 'READY', waitGroupId, createdSequence: this.seq, error: null,
       };
       this.tasks.set(task.taskId, task);
       if (waitGroupId) this.waitGroups.get(waitGroupId)?.pending.add(task.taskId);
@@ -623,13 +613,7 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
         // waited for this time (a paced loop's こま, a wait that ends) become ready when the waits are looked at
         // (recheckBlocked): their turns run once more in this same wake, not one wake later.
         for (let pass = 0; pass < 2; pass++) {
-          while (
-            this.running &&
-            !this.paused &&
-            this.ready.length &&
-            count < 2000 &&
-            nowMs() - started < 8
-          ) {
+          while (this.running && !this.paused && this.ready.length && count < 2000 && nowMs() - started < 8) {
             this.runTurn(false);
             count++;
           }
@@ -699,10 +683,24 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
       top.visual = top.waited = top.yielded = false;
       return false;
     }
+    emitTrace(task: Task, node: Statement, event: ControlTraceEvent) {
+      this.ui.onControlTrace?.(task, node, event);
+    }
+    traceScalar(v: RuntimeValue): string {
+      const text = Array.isArray(v) ? `[${v.length}]` : valueText(v, true);
+      return text.length > 60 ? text.slice(0, 59) + '…' : text;
+    }
+    traceCondition(cond: RuntimeExpression): string {
+      if (cond.kind === 'CompareExpression' || cond.kind === 'LogicalExpression' || cond.kind === 'UnaryExpression') return `${cond.kind}:${cond.op}`;
+      if (cond.kind === 'SensorRead') return `${cond.kind}:${cond.sensor}`;
+      return cond.kind;
+    }
     // A 〜まで／〜あいだ loop reads its condition when the loop is reached and once before each next turn, after the
     // こま's wait of a paced turn (normalizeStack), at the flow's own turn.
     enterLoopTurn(task: Task, frame: Extract<ExecFrame, { type: 'while' | 'until' }>) {
       frame.visual = frame.waited = frame.yielded = false;
+      frame.iteration = (frame.iteration || 0) + 1;
+      if (this.ui.onControlTrace) this.emitTrace(task, frame.node, { kind: 'loop', outcome: true, iteration: frame.iteration, total: null });
       this.enterBody(task, frame.node.body);
     }
     markTurn(task: Task, mark: 'visual' | 'waited') {
@@ -750,9 +748,9 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
           if (this.paceTurn(task, top)) return task.execStack.at(-1)!;
           if (top.remaining > 0) {
             top.remaining--;
+            if (this.ui.onControlTrace) this.emitTrace(task, top.node, { kind: 'loop', iteration: (top.total ?? 0) - top.remaining, total: top.total ?? null });
             task.execStack.push({ type: 'seq', nodes: top.node.body, index: 0 });
-            if (!top.node.body.some((n) => n.kind !== 'CommentLine'))
-              return { type: 'idle', node: top.node };
+            if (!top.node.body.some((n) => n.kind !== 'CommentLine')) return { type: 'idle', node: top.node };
             continue;
           }
           task.execStack.pop();
@@ -760,23 +758,19 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
         }
         if (top.type === 'forever') {
           if (this.paceTurn(task, top)) return task.execStack.at(-1)!;
+          top.iteration = (top.iteration || 1) + 1;
+          if (this.ui.onControlTrace) this.emitTrace(task, top.node, { kind: 'loop', iteration: top.iteration, total: null });
           task.execStack.push({ type: 'seq', nodes: top.node.body, index: 0 });
-          if (!top.node.body.some((n) => n.kind !== 'CommentLine'))
-            return { type: 'idle', node: top.node };
+          if (!top.node.body.some((n) => n.kind !== 'CommentLine')) return { type: 'idle', node: top.node };
           continue;
         }
         if (top.type === 'foreach') {
           if (this.paceTurn(task, top)) return task.execStack.at(-1)!;
           if (top.index < top.values.length) {
             const value = deepCopy(top.values[top.index++]);
-            task.execStack.push({
-              type: 'seq',
-              nodes: top.node.body,
-              index: 0,
-              binder: { name: top.node.binder, value },
-            });
-            if (!top.node.body.some((n) => n.kind !== 'CommentLine'))
-              return { type: 'idle', node: top.node };
+            if (this.ui.onControlTrace) this.emitTrace(task, top.node, { kind: 'loop', iteration: top.index, total: top.values.length });
+            task.execStack.push({ type: 'seq', nodes: top.node.body, index: 0, binder: { name: top.node.binder, value } });
+            if (!top.node.body.some((n) => n.kind !== 'CommentLine')) return { type: 'idle', node: top.node };
             continue;
           }
           task.execStack.pop();
@@ -794,7 +788,10 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
           this.selectSubject(task, top.node);
           const v = bool(evalExpression(condition!, this.context(task)));
           if (top.type === 'while' ? v : !v) this.enterLoopTurn(task, top);
-          else task.execStack.pop();
+          else {
+            if (this.ui.onControlTrace) this.emitTrace(task, top.node, { kind: 'loop', outcome: false, iteration: top.iteration || 0, total: null });
+            task.execStack.pop();
+          }
           continue;
         }
         break;
@@ -908,7 +905,7 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
         // (a loop's turn has its condition prepared: the loop's own, or the sentence's)
         const keep=bool(evalExpression((outcome.value as { condition: RuntimeExpression }).condition,this.context(task)));
         if (reason.loopFrame.type==='while'?keep:!keep) this.enterLoopTurn(task,reason.loopFrame);
-        else task.execStack.pop();
+        else { if (this.ui.onControlTrace) this.emitTrace(task, reason.loopFrame.node, { kind: 'loop', outcome: false, iteration: reason.loopFrame.iteration || 0, total: null }); task.execStack.pop(); }
       } else { this.executePreparedNode(task,outcome.value,reason.originalNode); this.markMoved(task,reason.originalNode); }
       if (task.state==='RUNNING') {
         if (this.normalizeStack(task)) this.enqueue(task); else this.finishTask(task,'DONE');
@@ -931,7 +928,7 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
       const v = bool(evalExpression(frame.condition || (frame.node as { condition: Expression }).condition, this.context(task)));
       const keep = frame.type === 'while' ? v : !v;
       if (keep) this.enterLoopTurn(task, frame);
-      else task.execStack.pop();
+      else { if (this.ui.onControlTrace) this.emitTrace(task, frame.node, { kind: 'loop', outcome: false, iteration: frame.iteration || 0, total: null }); task.execStack.pop(); }
     }
     enterBody(task: Task, nodes: Statement[], binder: Binder | null = null) {
       task.execStack.push({ type: 'seq', nodes, index: 0, ...(binder ? { binder } : {}) });
@@ -970,17 +967,28 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
           return;
         case 'NoOperation':
           return;
-        case 'Assignment':
-          this.runtime.writeTarget(n.target as TargetReference, evalExpression(n.value, ctx), ctx);
+        case 'Assignment': {
+          const target = n.target as TargetReference, next = evalExpression(n.value, ctx);
+          let before: RuntimeValue | undefined;
+          if (this.ui.onControlTrace) {
+            const prev = this.runtime.resolveBinding(target.name, target.qualifier === 'exact' ? null : target.qualifier, ctx);
+            if (prev?.kind === 'scalar') before = prev.get();
+          }
+          const b = this.runtime.writeTarget(target, next, ctx);
+          if (this.ui.onControlTrace && b.kind === 'scalar')
+            this.emitTrace(task, n, { kind: 'var', varName: target.name, beforeText: before === undefined ? '' : this.traceScalar(before), afterText: this.traceScalar(next) });
           this.ui.render?.();
           return;
+        }
         case 'NumericUpdate': {
-          const b = this.runtime.resolveBinding((n.target as TargetReference).name, (n.target as TargetReference).qualifier, ctx);
-          if (!b?.set) throw new AkariError('S301', `入れる先「${(n.target as TargetReference).name}」が ありません`);
-          const cur = b.get(),
-            v = evalExpression(n.value, ctx);
+          const target = n.target as TargetReference, b = this.runtime.resolveBinding(target.name, target.qualifier, ctx);
+          if (!b?.set) throw new AkariError('S301', `入れる先「${target.name}」が ありません`);
+          const cur = b.get(), v = evalExpression(n.value, ctx);
           if (Array.isArray(cur)) throw new AkariError('R411', 'これは 数の へんすうに 使う ブロックです');
-          this.runtime.writeTarget(n.target as TargetReference, addNumericUpdate(cur, v, n.op), ctx, {resolvedBinding: b});
+          const next = addNumericUpdate(cur, v, n.op);
+          this.runtime.writeTarget(target, next, ctx, { resolvedBinding: b });
+          if (this.ui.onControlTrace)
+            this.emitTrace(task, n, { kind: 'var', varName: target.name, beforeText: this.traceScalar(cur), afterText: this.traceScalar(next) });
           this.ui.renderMonitor?.();
           return;
         }
@@ -993,24 +1001,29 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
           execListMutation(n, ctx);
           this.ui.renderMonitor?.();
           return;
-        case 'IfStatement':
-          this.enterBody(task, bool(evalExpression(n.condition, ctx)) ? n.thenBody : n.elseBody);
+        case 'IfStatement': {
+          const outcome = bool(evalExpression(n.condition, ctx));
+          if (this.ui.onControlTrace) this.emitTrace(task, n, { kind: 'branch', outcome, evalShort: this.traceCondition(n.condition) });
+          this.enterBody(task, outcome ? n.thenBody : n.elseBody);
           return;
+        }
         case 'RepeatCount': {
           const count = numberInUnit(evalExpression(n.count, ctx), '回');
           if (!Number.isSafeInteger(count) || count < 0 || count > LIMITS.repeatCount)
             throw new AkariError('R413', 'くり返す 回数は 0、1、2 のような 数に します。マイナスや 小数、大きすぎる 数は 使えません');
+          if (this.ui.onControlTrace) this.emitTrace(task, n, { kind: 'loop', iteration: count > 0 ? 1 : 0, total: count });
           if (count > 0) {
-            task.execStack.push({ type: 'repeatCount', node: n, remaining: count - 1 });
+            task.execStack.push({ type: 'repeatCount', node: n, remaining: count - 1, total: count });
             this.enterBody(task, n.body);
           }
           return;
         }
         case 'RepeatWhile': {
           const v = bool(evalExpression(n.condition, ctx));
+          if (this.ui.onControlTrace) this.emitTrace(task, originalNode, { kind: 'loop', outcome: v, iteration: v ? 1 : 0, total: null });
           if (v) {
             // (originalNode is the sentence n was prepared from: the same kind)
-            task.execStack.push({ type: 'while', node: originalNode as RepeatWhile });
+            task.execStack.push({ type: 'while', node: originalNode as RepeatWhile, iteration: 1 });
             this.enterBody(task, n.body);
           }
           return;
@@ -1022,20 +1035,23 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
           // (under a profile's own limits a condition that calls a made block may take more than one turn: null leaves
           // the first reading to the loop's turn, which reads it a step at a time)
           const v = readCondition(condition || n.condition, {}, ctx);
+          if (this.ui.onControlTrace && v !== null) this.emitTrace(task, originalNode, { kind: 'loop', outcome: !v, iteration: v ? 0 : 1, total: null });
           if (!v) {
-            task.execStack.push({ type: 'until', node: originalNode as RepeatUntil, ...(condition ? { condition } : {}) });
+            task.execStack.push({ type: 'until', node: originalNode as RepeatUntil, ...(condition ? { condition } : {}), iteration: v === false ? 1 : 0 });
             if (v === false) this.enterBody(task, n.body);
           }
           return;
         }
         case 'Forever':
-          task.execStack.push({ type: 'forever', node: n });
+          task.execStack.push({ type: 'forever', node: n, iteration: 1 });
+          if (this.ui.onControlTrace) this.emitTrace(task, n, { kind: 'loop', iteration: 1, total: null });
           this.enterBody(task, n.body);
           return;
         case 'ForEach': {
           const arr = evalExpression(n.list, ctx);
           if (!Array.isArray(arr)) throw new AkariError('R411', '「それぞれ」は リストに 使います');
           const vals = deepCopy(arr) as ScalarValue[];
+          if (this.ui.onControlTrace) this.emitTrace(task, n, { kind: 'loop', iteration: vals.length ? 1 : 0, total: vals.length });
           if (vals.length) {
             task.execStack.push({ type: 'foreach', node: n, values: vals, index: 1 });
             this.enterBody(task, n.body, { name: n.binder, value: vals[0] });
@@ -1102,12 +1118,13 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
           if (ref) {
             const old = references.get(ref);
             if (old) this.waitGroups.delete(old);
-            const wg: WaitGroup = { id: `wait-${++this.waitSeq}`, sender: task, pending: new Set(), ref, references };
+            const wg: WaitGroup = { id: `wait-${++this.waitSeq}`, sender: task, pending: new Set(), ref, references, message: msg, node: n };
             references.set(ref, wg.id);
             this.waitGroups.set(wg.id, wg);
             this.spawnDistributed('message', { message: msg }, wg.id, only);
             if (!wg.pending.size) { references.delete(ref); this.waitGroups.delete(wg.id); }
           } else this.spawnDistributed('message', { message: msg }, null, only);
+          if (this.ui.onControlTrace) this.emitTrace(task, n, { kind: 'broadcast', message: msg, waiting: false });
           return;
         }
         case 'WaitBroadcastGroup': {
@@ -1115,19 +1132,23 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
           const id = references.get(n.broadcastRef), wg = this.waitGroups.get(id);
           references.delete(n.broadcastRef);
           if (!wg || !wg.pending.size) { this.waitGroups.delete(id); return; }
+          wg.node = n;
+          if (this.ui.onControlTrace) this.emitTrace(task, n, { kind: 'broadcast', message: wg.message ?? n.broadcastRef, waiting: true });
           // (the group was found by this id)
           this.block(task, { kind: 'waitGroup', waitGroupId: id! });
           return;
         }
         case 'BroadcastAndWait': {
           const msg = stringv(evalExpression(n.message, ctx)), only = (n as { targets?: Expression[] }).targets ? this.targetRuntimeIds((n as { targets: Expression[] }).targets, ctx) : null,
-            wg: WaitGroup = { id: `wait-${++this.waitSeq}`, sender: task, pending: new Set() };
+            wg: WaitGroup = { id: `wait-${++this.waitSeq}`, sender: task, pending: new Set(), message: msg, node: n };
           this.waitGroups.set(wg.id, wg);
           const ts = this.spawnDistributed('message', { message: msg }, wg.id, only);
           if (ts.length) {
+            if (this.ui.onControlTrace) this.emitTrace(task, n, { kind: 'broadcast', message: msg, waiting: true });
             this.block(task, { kind: 'waitGroup', waitGroupId: wg.id });
             return;
           }
+          if (this.ui.onControlTrace) this.emitTrace(task, n, { kind: 'broadcast', message: msg, waiting: false });
           this.waitGroups.delete(wg.id);
           return;
         }
@@ -1147,8 +1168,9 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
         case 'TimedRepeat': {
           const sec = numberInUnit(evalExpression(n.seconds, ctx), '秒');
           if (sec < 0) throw new AkariError('R412', 'くり返す 時間は 0より 小さく できません');
+          if (this.ui.onControlTrace) this.emitTrace(task, originalNode, { kind: 'loop', outcome: sec > 0, iteration: sec > 0 ? 1 : 0, total: null });
           if (sec > 0) {
-            task.execStack.push({ type: 'while', node: originalNode as LoopNode, condition: { kind: 'DeadlineBound', deadline: ensureFinite(this.runtime.now() + sec * 1000) } });
+            task.execStack.push({ type: 'while', node: originalNode as LoopNode, condition: { kind: 'DeadlineBound', deadline: ensureFinite(this.runtime.now() + sec * 1000) }, iteration: 1 });
             this.enterBody(task, n.body);
           }
           return;
@@ -1237,21 +1259,12 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
         throw new AkariError('S308', '入れる ものの 名前が 合いません');
       const vals = names.length ? def.args.map((name) => sourceValues[names.indexOf(name)]) : sourceValues;
       const frame: CallFrame = {
-        id: def.id,
-        runtimeId: ctx.runtimeId,
-        broadcastGroups: new Map<string, string>(),
-        name: def.name,
+        id: def.id, runtimeId: ctx.runtimeId, broadcastGroups: new Map<string, string>(), name: def.name,
         args: new Map(def.args.map((a, i): [string, RuntimeValue] => [a, vals[i]])),
-        locals: new Map<string, RuntimeValue>(),
-        localLists: new Map<string, ScalarValue[]>(),
+        locals: new Map<string, RuntimeValue>(), localLists: new Map<string, ScalarValue[]>(),
       };
       task.callFrames.push(frame);
-      task.execStack.push({ type: 'callBoundary', frame });
-      task.execStack.push({
-        type: 'seq',
-        nodes: this.compiled.astByKey.get(`action:${def.id}`)?.body || [],
-        index: 0,
-      });
+      task.execStack.push({ type: 'callBoundary', frame }, { type: 'seq', nodes: this.compiled.astByKey.get(`action:${def.id}`)?.body || [], index: 0 });
     }
     startLanes(task: Task, lanes: { nodes: Statement[]; binder?: Binder | null }[]): void {
       if (this.tasks.size + lanes.length > LIMITS.activeTasks)
@@ -1468,8 +1481,11 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
             // (a group with a name keeps the map it is named in)
             if (wg.ref) wg.references!.delete(wg.ref);
             this.waitGroups.delete(wg.id);
-            if (wg.sender.state === 'BLOCKED' && wg.sender.blockReason?.kind === 'waitGroup' && wg.sender.blockReason.waitGroupId === wg.id)
+            if (wg.sender.state === 'BLOCKED' && wg.sender.blockReason?.kind === 'waitGroup' && wg.sender.blockReason.waitGroupId === wg.id) {
+              if (this.ui.onControlTrace && !wg.sender.blockReason.lanes && wg.node)
+                this.emitTrace(wg.sender, wg.node, { kind: 'broadcast', message: wg.message ?? '', waiting: false });
               this.unblock(wg.sender);
+            }
           }
         }
       }
@@ -1528,44 +1544,17 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
       e.line = line;
       e.akariSource = { key };
       const record: ErrorRecord = {
-        id: ++this.errorSequence,
-        taskId: task.taskId,
-        targetId: task.targetId,
-        runtimeId: task.runtimeId,
-        eventType: task.eventType,
-        eventContext: { ...task.eventContext },
-        code: e.code,
-        message: e.message,
-        key,
-        line,
-        column: e.column || 1,
-        statement: source.split(/\r\n?|\n/)[line - 1] || task.currentNode?.kind || '',
-        source,
+        id: ++this.errorSequence, taskId: task.taskId, targetId: task.targetId, runtimeId: task.runtimeId,
+        eventType: task.eventType, eventContext: { ...task.eventContext }, code: e.code, message: e.message,
+        key, line, column: e.column || 1, statement: source.split(/\r\n?|\n/)[line - 1] || task.currentNode?.kind || '', source,
         // (deepCopy gives a plain object as it is)
         ...(e.quotedList ? { quotedList: { ...(deepCopy as <T>(v: T) => T)(e.quotedList), ownerKey: sourceKey } } : {}),
         callStack: [...task.errorCallStack],
-        frames: [
-          ...task.callFrames.map((f) => snapshotFrame(f, 'action')),
-          ...(e.akariFrames || []),
-        ],
-        binders: task.execStack
-          .filter((x) => (x as { binder?: Binder }).binder)
-          .map((x): [string, RuntimeValue] => [(x as { binder: Binder }).binder.name, deepCopy((x as { binder: Binder }).binder.value)]),
-        projectVariables: snapshotEntries(this.runtime.projectVars),
-        projectLists: snapshotEntries(this.runtime.projectLists),
-        actor: actor
-          ? {
-              runtimeId: actor.runtimeId,
-              baseId: actor.baseId,
-              x: actor.x,
-              y: actor.y,
-              direction: actor.direction,
-              scalePercent: actor.scalePercent,
-              visible: actor.visible,
-              variables: snapshotEntries(actor.vars),
-              lists: snapshotEntries(actor.lists),
-            }
-          : null,
+        frames: [...task.callFrames.map((f) => snapshotFrame(f, 'action')), ...(e.akariFrames || [])],
+        binders: task.execStack.filter((x) => (x as { binder?: Binder }).binder).map((x): [string, RuntimeValue] => [(x as { binder: Binder }).binder.name, deepCopy((x as { binder: Binder }).binder.value)]),
+        projectVariables: snapshotEntries(this.runtime.projectVars), projectLists: snapshotEntries(this.runtime.projectLists),
+        actor: actor ? { runtimeId: actor.runtimeId, baseId: actor.baseId, x: actor.x, y: actor.y, direction: actor.direction,
+          scalePercent: actor.scalePercent, visible: actor.visible, variables: snapshotEntries(actor.vars), lists: snapshotEntries(actor.lists) } : null,
       };
       record.chars = JSON.stringify(record).length;
       freezeRecord(record);
@@ -1786,19 +1775,7 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
     }
     execLooks(task: Task, n: Extract<Statement, { kind: 'LooksCommand' }>, ctx: ReturnType<EventScheduler['context']>): void {
       const arg: (i: number) => RuntimeValue = (i) => evalExpression(n.args[i], ctx),
-        actorOps = new Set([
-          'FRONT',
-          'BACK',
-          'HIDE',
-          'SHOW',
-          'NEXT_COSTUME',
-          'PREV_COSTUME',
-          'SET_SCALE',
-          'FORWARD_LAYERS',
-          'BACKWARD_LAYERS',
-          'SET_COLOR',
-          'SET_COSTUME',
-        ]);
+        actorOps = new Set(['FRONT', 'BACK', 'HIDE', 'SHOW', 'NEXT_COSTUME', 'PREV_COSTUME', 'SET_SCALE', 'FORWARD_LAYERS', 'BACKWARD_LAYERS', 'SET_COLOR', 'SET_COSTUME']);
       if (actorOps.has(n.op)) {
         const a = this.runtime.requireActor(ctx),
           c = this.runtime.component(ctx.runtimeId);
@@ -1926,21 +1903,15 @@ export function createRuntimeScheduler(base: RuntimeBase, model: RuntimeModel) {
         const value = evalExpression(n.args[0], ctx),
           name = typeof value === 'string' ? value : stringv(value, (this.project.sounds?.length?`鳴らす 音の 名前は 文字です。れい：「${this.project.sounds[0].name}」を鳴らす`:'鳴らす 音の 名前は 文字です。作品に 音を 入れてから、その 名前を「 」で 書きます')),
           hid = this.runtime.startSample(name, ctx, n.op === 'SAMPLE_WAIT' ? ended : null);
-        if (n.op === 'SAMPLE_WAIT') {
-          this.block(task, { kind: 'audio', handleId: hid });
-          return;
-        }
+        if (n.op === 'SAMPLE_WAIT') this.block(task, { kind: 'audio', handleId: hid });
         return;
       }
-      const freq = num(0),
-        sec = num(1);
+      const freq = num(0), sec = num(1);
       if (freq < 30 || freq > 5000 || sec < 0.01 || sec > 60)
         throw freq < 30 || freq > 5000 ? valueError('R412', '音の 高さは 30Hzから 5000Hzまでの 数に します', n.args[0])
           : valueError('R412', '鳴らす 時間は 0.01秒から 60秒までの 数に します', n.args[1]);
       const hid = this.runtime.startTone(freq, sec, ctx, n.op === 'TONE_WAIT' ? ended : null);
-      if (n.op === 'TONE_WAIT') {
-        this.block(task, { kind: 'audio', handleId: hid });
-      }
+      if (n.op === 'TONE_WAIT') this.block(task, { kind: 'audio', handleId: hid });
     }
     execClone(task: Task, n: Extract<Statement, { kind: 'CloneCommand' }>, ctx: ReturnType<EventScheduler['context']>) {
       let src: string;

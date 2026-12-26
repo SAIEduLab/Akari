@@ -18,10 +18,10 @@ export interface TurnMarks { visual?: boolean; waited?: boolean; yielded?: boole
 export type ExecFrame = TurnMarks & (
   | { type: 'seq'; nodes: Statement[]; index: number; binder?: Binder }
   | { type: 'frameYield'; node: Statement }
-  | { type: 'repeatCount'; node: RepeatCount; remaining: number }
-  | { type: 'while'; node: LoopNode; condition?: RuntimeExpression }
-  | { type: 'until'; node: RepeatUntil; condition?: RuntimeExpression }
-  | { type: 'forever'; node: Forever }
+  | { type: 'repeatCount'; node: RepeatCount; remaining: number; total?: number }
+  | { type: 'while'; node: LoopNode; condition?: RuntimeExpression; iteration?: number }
+  | { type: 'until'; node: RepeatUntil; condition?: RuntimeExpression; iteration?: number }
+  | { type: 'forever'; node: Forever; iteration?: number }
   | { type: 'foreach'; node: ForEach; values: ScalarValue[]; index: number }
   | { type: 'callBoundary'; frame: CallFrame });
 export type LoopNode = RepeatWhile | Extract<Statement, { kind: 'TimedRepeat' }>;
@@ -54,7 +54,7 @@ export interface Task {
   laneParent?: Task; laneRoot?: Task; extensionAbort?: AbortController; createdCopies?: PartValue[];
 }
 // The flows started by one signal (or a flow's lanes), and the flow that waits for them.
-export interface WaitGroup { id: string; sender: Task; pending: Set<string>; ref?: string; references?: Map<string, string> }
+export interface WaitGroup { id: string; sender: Task; pending: Set<string>; ref?: string; references?: Map<string, string>; message?: string; node?: Statement }
 // A continuous rule (or a 名人 move) of one part, and how far it has moved.
 export type Continuous = RuleControl | MoveControl;
 export interface RuleControl {
