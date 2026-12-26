@@ -3,9 +3,10 @@ import { BLOCK_SCHEMA_BY_ID } from './05-command-presentation.ts';
 import { blockZoomStep } from './09-editor-sessions.ts';
 import { createViewBase } from './10-view-base.ts';
 import { createViewEditing } from './10-view-editing.ts';
+import { createFlowBlocks } from './10-flow-blocks.ts';
 import { createViewDrawing } from './10-view-drawing.ts';
 import type { Component } from '../types/project.d.ts';
-import type { BlockElement, BlockViewOptions, PendingPan, PhrasePart, PressedControl, ViewAvailability, ViewPoint, ViewRedraw, ViewVars } from '../types/block-view.d.ts';
+import type { BlockElement, BlockViewOptions, FlowBranchLayout, PendingPan, PhrasePart, PressedControl, ViewAvailability, ViewPoint, ViewRedraw, ViewVars } from '../types/block-view.d.ts';
 import type { BlockIndexEntry } from '../types/blocks.d.ts';
 import type { Diagnostic } from '../types/compiled.d.ts';
 
@@ -22,6 +23,7 @@ export function createBlockEditorView(options: BlockViewOptions) {
   const viewRedraw = {} as ViewRedraw;
   createViewBase(viewVars, viewCalls, viewRedraw);
   createViewEditing(viewVars, viewCalls, viewRedraw);
+  createFlowBlocks(viewVars, viewCalls, viewRedraw);
   createViewDrawing(viewVars, viewCalls, viewRedraw);
   viewVars.options = options;
   ({
@@ -120,7 +122,7 @@ export function createBlockEditorView(options: BlockViewOptions) {
     viewVars.planeFloor = 0,
     viewVars.openAnchor = null;
   viewVars.shapeObserver =
-    typeof ResizeObserver === 'function' ? new ResizeObserver(() => viewCalls.scheduleGeometry()) : null;
+    typeof ResizeObserver === 'function' ? new ResizeObserver(() => { viewCalls.syncFlowGeometry(); viewCalls.scheduleGeometry(); }) : null;
   viewVars.root.classList.add('blockui-editor');
   viewVars.root.setAttribute('aria-label', 'ブロックで作るところ');
   viewVars.controls = viewCalls.E('div', 'blockui-view-controls'),
@@ -286,6 +288,16 @@ export function createBlockEditorView(options: BlockViewOptions) {
   viewVars.root.append(viewVars.layout);
   viewVars.promptArea = viewCalls.E('div', 'blockui-replacement');
   viewVars.root.append(viewVars.promptArea);
+  viewVars.flowActionDock = viewCalls.E('div', 'flow-action-dock');
+  viewVars.flowGateDrawer = viewCalls.E('section', 'flow-gate-drawer');
+  viewVars.flowLayoutFreeze = new Map<string, FlowBranchLayout>();
+  viewVars.flowLayoutOverride = new Map<string, FlowBranchLayout>();
+  viewVars.flowGateNodeId = null;
+  viewVars.flowTrace = null;
+  viewVars.flowDockMenuOpen = false;
+  viewVars.flowActorColors = new Map<string, string>();
+  viewVars.flowMultiActor = false;
+  viewVars.flowPulseTimer = null;
   viewCalls.listen(viewVars.workspace, 'scroll', () => {
     const current = viewCalls.session();
     const owner = current?.ownerKey === viewVars.displaySession?.ownerKey ? current : viewVars.displaySession;
@@ -470,7 +482,10 @@ export function createBlockEditorView(options: BlockViewOptions) {
     if (viewVars.pan?.id !== event.pointerId) return;
     const press = viewVars.pan.blank && !viewVars.pan.moved;
     viewCalls.endPan();
-    if (press) viewCalls.letGoOfSelection();
+    if (press) {
+      viewCalls.letGoOfSelection();
+      viewCalls.syncFlowSelection();
+    }
   });
   viewCalls.listen(viewVars.workspace, 'pointercancel', viewCalls.endPan);
   // A block that hands its finger over to the workspace loses the capture too; only the workspace's own loss ends the move.
@@ -658,7 +673,7 @@ export function createBlockEditorView(options: BlockViewOptions) {
     if (!started) {
       viewCalls.cancelDrag();
       // A long press let go without moving selects the block and shows its tools (E-09).
-      if (state.held && state.id) { viewCalls.selection(state.id); viewCalls.locationElement({ id: state.id })?.focus({ preventScroll: true }); }
+      if (state.held && state.id) { viewCalls.selection(state.id); viewCalls.syncFlowSelection(); viewCalls.locationElement({ id: state.id })?.focus({ preventScroll: true }); }
       return;
     }
     const wb = viewVars.workspace.getBoundingClientRect(), pb = viewVars.palette.getBoundingClientRect(),
@@ -707,6 +722,7 @@ export function createBlockEditorView(options: BlockViewOptions) {
   // A text field's editing surface closes when the focus leaves the field, its value and the value's tools, and nothing
   // is left to decide in it (E-12).
   viewCalls.listen(viewVars.root, 'focusout', (event) => {
+    viewCalls.onFlowFocusOut(event.target as Element | null, event.relatedTarget as Element | null);
     // (the focus leaves an element for an element or nowhere)
     const field = (event.target as Element).closest?.('.blockui-editing-field'), to = event.relatedTarget as Node | null;
     if (!field || [field, field.closest('.blockui-node'), field.closest('.blockui-input-slot')].some(n => n?.contains(to)) ||
@@ -717,6 +733,7 @@ export function createBlockEditorView(options: BlockViewOptions) {
   viewCalls.listen(viewVars.root, 'focusin', (event) => {
     // (the focus comes to an element of the page; the press was on a node)
     viewCalls.closeBlockPopovers(event.target as Node, true);
+    viewCalls.onFlowFocusIn(event.target as Element | null);
     if (viewVars.pointerFocusTarget && (event.target as Node).contains(viewVars.pointerFocusTarget as Node)) return;
     viewCalls.focusBlockField(event.target as HTMLElement);
   });
@@ -725,6 +742,7 @@ export function createBlockEditorView(options: BlockViewOptions) {
     // A block put in with the keyboard gives its empty value the typing, as with a mouse (E-03).
     viewVars.lastPointerType = 'keyboard';
     if (event.isComposing) return;
+    if (viewCalls.handleFlowKeydown(event)) return;
     if (event.key === 'Tab') {
       if (viewVars.deferredFocus === event.target) {
         viewVars.deferredFocus = null;
@@ -749,6 +767,7 @@ export function createBlockEditorView(options: BlockViewOptions) {
       event.preventDefault();
       event.stopPropagation();
       viewCalls.selection((event.target as HTMLElement).dataset.blockId!);
+      viewCalls.syncFlowSelection();
       return;
     }
     // Delete or Backspace on a selected sentence deletes it (E-05); in a field they delete characters.
@@ -779,8 +798,10 @@ export function createBlockEditorView(options: BlockViewOptions) {
         return;
       }
       if (viewVars.pending) viewCalls.cancelField();
-      else if (!viewVars.destination && !viewVars.replacement && !viewVars.moving && !viewVars.drag && !viewCalls.session()?.blockDraft && viewCalls.letGoOfSelection())
+      else if (!viewVars.destination && !viewVars.replacement && !viewVars.moving && !viewVars.drag && !viewCalls.session()?.blockDraft && viewCalls.letGoOfSelection()) {
+        viewCalls.syncFlowSelection();
         viewCalls.announce('えらぶのを やめたよ。つぎに 入れる ブロックは、本文の さいごに 入るよ');
+      }
       else {
         viewVars.destination = null; viewVars.replacement = null; viewVars.moving = null; viewCalls.cancelDrag();
         viewCalls.notifyPending(); viewCalls.renderReplacement(); viewCalls.renderPalette(); viewCalls.updateControls(); viewCalls.showImpliedDestination();
@@ -800,13 +821,15 @@ export function createBlockEditorView(options: BlockViewOptions) {
     // Keep the design canvas Delete and execution shortcuts out of nested inputs.
     if (viewVars.root.contains(event.target as Node | null) && event.key !== 'Tab') event.stopPropagation();
   });
-  viewCalls.listen(viewVars.doc.defaultView, 'resize', () => { viewCalls.updateFieldWidths(); viewCalls.scheduleGeometry(); });
+  viewCalls.listen(viewVars.doc.defaultView, 'resize', () => { viewCalls.updateFieldWidths(); viewCalls.syncFlowGeometry(); viewCalls.scheduleGeometry(); });
   viewVars.fontStyleObserver = viewVars.doc.head && typeof viewVars.doc.defaultView.MutationObserver === 'function'
     ? new viewVars.doc.defaultView.MutationObserver(() => { viewCalls.updateFieldWidths(); viewCalls.scheduleGeometry(); }) : null;
   viewVars.fontStyleObserver?.observe(viewVars.doc.head, {childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['media','disabled','href','rel']});
   if (viewVars.doc.fonts) viewCalls.listen(viewVars.doc.fonts, 'loadingdone', viewCalls.scheduleGeometry);
+  viewCalls.initFlowChrome();
   viewCalls.render({ force: true });
   return { render: viewCalls.render, flush: viewCalls.flush, cancel: viewCalls.cancel, destroy: viewCalls.destroy, highlight: viewCalls.highlight, focus: viewCalls.focus, restorePending: viewCalls.restorePending, releaseInteraction: viewCalls.releaseInteraction,
+    applyFlowTrace: viewCalls.applyFlowTrace, anchorParentHeading: viewCalls.anchorParentHeading, getFlowAnchor: viewCalls.getFlowAnchor,
     interactionActive: () => !!(viewVars.moving || viewVars.replacement || viewVars.drag) && !viewVars.destroyed && viewVars.root.isConnected && viewVars.root.getClientRects().length > 0 };
 }
 createBlockEditorView.sequence = 0;

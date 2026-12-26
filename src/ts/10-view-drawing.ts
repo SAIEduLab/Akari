@@ -4,7 +4,7 @@ import { ADVANCED_ONLY_SCHEMA_IDS, blockPaletteGroup, blockShapeKind, blockZoomC
 import { nodeForSearchHint } from './09-editor-search-core.ts';
 import { blockBodyRanges } from './09-editor-search.ts';
 import { appendDiagnosticDetails, childDiagnosticText } from './10-diagnostic-text.ts';
-import type { BlockElement, BlockHandle, BodyPlace, DisabledWrites, DragState, FocusedElement, InputPlace, OperationAnswer, PhrasePart, ScreenPoint, ViewBaseCalls, ViewDrawingCalls, ViewEditingCalls, ViewRedraw, ViewVars } from '../types/block-view.d.ts';
+import type { BlockElement, BlockHandle, BodyPlace, DisabledWrites, DragState, FocusedElement, InputPlace, OperationAnswer, PhrasePart, ScreenPoint, ViewBaseCalls, ViewDrawingCalls, ViewEditingCalls, ViewFlowCalls, ViewRedraw, ViewVars } from '../types/block-view.d.ts';
 import type { BlockIndexEntry, BlockSchema, BlockTree, InputItem, InsertLocation, SchemaItem } from '../types/blocks.d.ts';
 import type { DataWrites } from '../types/view.d.ts';
 import type { HintBinding, PendingEdit } from '../types/editor.d.ts';
@@ -19,7 +19,7 @@ import type { Diagnostic } from '../types/compiled.d.ts';
 // createBlockEditorView: viewVars is the state of that one view, viewCalls the functions it offers the parts after it
 // and those it calls from the parts before it, and viewRedraw the redraw request of the parts before it, which it
 // fills with render.
-export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls & ViewEditingCalls, viewRedraw: ViewRedraw): asserts viewCalls is ViewBaseCalls & ViewEditingCalls & ViewDrawingCalls {
+export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls & ViewEditingCalls & ViewFlowCalls, viewRedraw: ViewRedraw): asserts viewCalls is ViewBaseCalls & ViewEditingCalls & ViewFlowCalls & ViewDrawingCalls {
   // Between two blocks the place is a thin line; the last place of a body keeps 「＋ ここに入れる」 (E-07).
   function insertion(parentId: string, body: string, pos: number, end = false) {
     const b = viewCalls.button(
@@ -373,6 +373,7 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
       recovery.append(viewCalls.E('span', '', '「 」で かこんだ 名前は 文字です。' + (candidates.length ? '使う リストを えらびなおせます。' : '使える リストが ありません。')), select);
       box.append(recovery);
     }
+    viewCalls.enhanceFlowSlot(box, child);
     return box;
   }
   // The least and the most items of a list input as the language counts them: a made block takes as many as its
@@ -458,6 +459,7 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
       head.append(viewCalls.E('span', 'blockui-slot-label', label), ...valueTools(location, label, literal));
       wrap.append(head);
     }
+    viewCalls.enhanceFlowSlot(wrap, literal);
     return wrap;
   }
   function valueTools(location: InputPlace, label: string, child: BlockTree) {
@@ -720,13 +722,14 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
         const active=viewVars.doc.activeElement,focused=active?.closest<HTMLElement>('.blockui-node');
         // Expanding an inline field on focus can put its ancestor under the
         // released pointer. Keep the field the user actually entered selected.
-        if(focused&&focused!==box&&box.contains(focused)&&active!.matches('input,textarea'))
+        if(focused&&focused!==box&&box.contains(focused)&&active!==viewVars.pointerFocusPrevious&&active!.matches('input,textarea'))
           viewCalls.selection(focused.dataset.blockId!);
         else {
           viewCalls.selection(node.id);
           // A press on a block's words gives the block the focus, so Delete and Backspace act on it (E-05).
           if (!(event.target as Element).closest('input,textarea,select,button,summary,label,a,[contenteditable]')) box.focus({ preventScroll: true });
         }
+        viewCalls.syncFlowSelection();
       }
     });
     const line = viewCalls.session()?.nodeMap?.get?.(node.id)?.sourceSpan?.startLine;
@@ -977,10 +980,13 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
       }));
       content.append(viewCalls.faceRuby(main));
     }
+    viewCalls.enhanceFlowNode(node, schema, info, box, content, main);
+    const renderedBodies: { key: string; el: HTMLElement }[] = [];
     for (const slot of schema.bodies) {
       const body = statementBody(node, slot);
-      if (body) content.append(body);
+      if (body) renderedBodies.push({ key: slot.key, el: body });
     }
+    viewCalls.enhanceFlowBodies(node, schema, content, renderedBodies);
     if(schema.category==='script'&&node.inputs.units?.length){
       const units=viewCalls.E('section','blockui-document-units');units.setAttribute('aria-label','同じ 本文の ほかの きっかけ');
       for(const unit of node.inputs.units)units.append(renderNode(unit));
@@ -1114,6 +1120,9 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
       for (const id of s?.scrollState?.blockOpenAnnotations || []) viewVars.openAnnotations.add(id);
       viewVars.diagnosticPage = 0;
       viewVars.diagnosticsOpen = false;
+      viewVars.flowLayoutFreeze.clear();
+      viewVars.flowLayoutOverride.clear();
+      viewVars.flowGateNodeId = null;
     }
     if (s !== viewVars.displaySession || nextSignature !== viewVars.signature) viewVars.selected = s?.blockSelection || '';
     if (ownerChanged) viewVars.openEditors.clear();
@@ -1174,6 +1183,7 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
       const diagnostics = viewCalls.diagnosticSummary();
       if (diagnostics) viewVars.world.append(diagnostics);
       viewVars.world.append(viewCalls.eventHat());
+      viewCalls.prepareFlowTree();
       try {
         viewVars.world.append(renderNode(viewVars.tree));
       } catch (error) {
@@ -1194,6 +1204,7 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
     viewVars.workspace.scrollLeft = scroll.left;
     viewCalls.rememberViewState();
     viewCalls.applyHighlight();
+    viewCalls.syncFlowAfterRender();
     viewVars.options.onPresentation?.();
     if (focusKey) {
       const field = [...viewVars.workspace.querySelectorAll<HTMLElement>('[data-focus-key]')].find(
@@ -1415,9 +1426,11 @@ export function createViewDrawing(viewVars: ViewVars, viewCalls: ViewBaseCalls &
     }
     slot?.classList.add('blockui-slot-active');
     if(slot)viewVars.doc.defaultView.requestAnimationFrame(()=>viewCalls.placeSlotHead(slot));
+    viewCalls.syncFlowSelection();
   }
   function destroy() {
     if (viewVars.destroyed) return;
+    viewCalls.destroyFlow();
     viewCalls.cancelDrag();
     viewCalls.endPan();
     viewVars.shapeObserver?.disconnect();

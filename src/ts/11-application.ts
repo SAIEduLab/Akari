@@ -1,7 +1,7 @@
 import { productLabel } from './00-prelude.ts';
-import { AKARI_RUNTIME, AkariError, LIMITS, MEIJIN_OWNER, STORAGE_KEYS, clamp, cloneDesignProject, cpLen, normalizeSource } from './02-language-contracts.ts';
+import { AKARI_RUNTIME, AkariError, LIMITS, MEIJIN_OWNER, STORAGE_KEYS, clamp, cloneDesignProject, cpLen } from './02-language-contracts.ts';
 import { DANGO_MASCOT_ASSET_ID, STANDARD_AKARI_MASCOT, makeDefaultAssetStore, makeEmptyProject } from './03-default-assets-core.ts';
-import { validateDesignProject } from './03-default-assets.ts';
+import { buildSymbols, validateDesignProject } from './03-default-assets.ts';
 import { scriptBySourceKey, sourceRegistry } from './07-semantic-analysis-core.ts';
 import { compileProject } from './07-semantic-analysis.ts';
 import { createAkariStageView } from './08-stage-view.ts';
@@ -11,11 +11,14 @@ import { createBlockEditorView } from './10-block-view.ts';
 import { createAppToolsCore } from './11-app-tools-core.ts';
 import { createAppTools } from './11-app-tools.ts';
 import { createAppServices } from './11-app-services.ts';
+import { createFlowRuntimeController } from './11-flow-runtime.ts';
 import { createAppRun } from './11-app-run.ts';
 import { createAppCommands } from './11-app-commands.ts';
 import { createAppDrawing } from './11-app-drawing.ts';
+import { createCodeFlowController, lineOpensBlock } from './11-code-flow.ts';
 import type { FocusTarget, Thrown } from '../types/view.d.ts';
 import type { AkariApp, AppError, AppRedraw, AppVars } from '../types/app.d.ts';
+import type { FlowBranchTrace, FlowLoopTrace } from '../types/block-view.d.ts';
 import type { ComponentType, EventName } from '../types/project.d.ts';
 import type { Diagnostic } from '../types/compiled.d.ts';
 import type { EditorSession } from '../types/editor.d.ts';
@@ -378,6 +381,23 @@ export function initApp() {
     session: null,
     view: null,
   };
+  appVars.codeFlow = null;
+  appVars.flowRuntime = null;
+  appVars.flowLiveTrace = {
+    active: false,
+    key: null,
+    activeLine: null,
+    scrubHighlight: null,
+    branchOutcomes: new Map<number, boolean>(),
+    branches: new Map<number, FlowBranchTrace>(),
+    loops: new Map<number, FlowLoopTrace>(),
+    varDeltas: new Map<number, { readonly name: string; readonly beforeText: string; readonly afterText: string }>(),
+    evalNotes: new Map<number, string>(),
+    lineHits: new Map<number, number>(),
+    pinnedLabel: null,
+  };
+  appVars.codeFlowCommitDepth = 0;
+  appVars.codeFlowCardSynced = null;
   appVars.sourceOverviewOpen = false, appVars.sourceOverviewViews = [], appVars.sourceOverviewObserver = null, appVars.sourceOverviewSignature = '';
   appVars.entryLayoutPlaced=false;
   appVars.entryControlHomes=new Map<Element, Comment>();
@@ -452,9 +472,12 @@ export function initApp() {
       // (a click step of the guide has its clicks; a trace not there is not below them)
       ||(tutorialAllows(appVars.tutorial,'runtime:click')&&!appVars.tutorialTrace?.busy&&appVars.tutorialTrace?.clicks!<tutorialStep(appVars.tutorial)!.clicks!)),
     onRuntimeClick: id => {
-      if(!appVars.tutorial)return true;
-      if(!tutorialAllows(appVars.tutorial,'runtime:click')||id!==appVars.tutorial.target||!appVars.tutorialTrace||appVars.tutorialTrace.busy||appVars.tutorialTrace.clicks>=tutorialStep(appVars.tutorial)!.clicks!)return false;
-      appVars.tutorialTrace.clicks++;appVars.tutorialTrace.busy=true;appVars.tutorialTrace.sawTask=false;return true;
+      if (appVars.tutorial) {
+        if (!tutorialAllows(appVars.tutorial, 'runtime:click') || id !== appVars.tutorial.target || !appVars.tutorialTrace || appVars.tutorialTrace.busy || appVars.tutorialTrace.clicks >= tutorialStep(appVars.tutorial)!.clicks!) return false;
+        appVars.tutorialTrace.clicks++; appVars.tutorialTrace.busy = true; appVars.tutorialTrace.sawTask = false;
+      }
+      appVars.flowRuntime?.recordClickInput(id);
+      return true;
     },
     onDesignPointer: (e, id) => {
       if (!appCalls.modelLocked() && appCalls.selectObject(id)) {
@@ -522,10 +545,23 @@ export function initApp() {
   // 名人 scripts belong to no part; the editor lists them under this pseudo owner.
   appVars.MEIJIN_TARGET = Object.freeze({ id: MEIJIN_OWNER, name: '名人の本文', type: MEIJIN_OWNER });
   appVars.inspectorNodes = [];
-  appCalls.$('#runtimeInspectBtn').onclick = appCalls.openRuntimeInspector;
-  appCalls.$('#runtimeInspectorClose').onclick = appCalls.closeRuntimeInspector;
+  appCalls.$('#runtimeInspectBtn').onclick = () => {
+    appCalls.openRuntimeInspector();
+    if (appVars.inspectorNodes.length) {
+      appVars.flowRuntime?.onInspectorChange(true);
+      appVars.codeFlow?.refresh();
+      appCalls.syncFlowTrace();
+    }
+  };
+  appCalls.$('#runtimeInspectorClose').onclick = () => {
+    appCalls.closeRuntimeInspector();
+    appVars.flowRuntime?.onInspectorChange(false);
+  };
   appCalls.$('#runtimeInspectorStop').onclick = appCalls.stopRun;
-  appCalls.$('#runtimeInspector').addEventListener('close', () => { if (appVars.inspectorNodes.length) appCalls.closeRuntimeInspector(); });
+  appCalls.$('#runtimeInspector').addEventListener('close', () => {
+    if (appVars.inspectorNodes.length) appCalls.closeRuntimeInspector();
+    appVars.flowRuntime?.onInspectorChange(false);
+  });
   new ResizeObserver(() => appCalls.placeProjectNameText()).observe(appCalls.$('.menutool'));
   appVars.restoringSnapshot=false;
   appVars.openRequest = null;
@@ -818,11 +854,7 @@ export function initApp() {
       // (a text split has a last piece; the pattern matches at the start of any text)
       const prefix = t.value.slice(0, t.selectionStart).split('\n').at(-1)!,
         indent = prefix.match(/^ */)![0];
-      const code = normalizeSource(prefix).lines[0].code;
-      const opens =
-        /(?:なら、次のことをする|そうでなければ、次のことをする|(?:くり返す|繰り返す))$/.test(
-          code,
-        );
+      const opens = lineOpensBlock(prefix);
       e.preventDefault();
       const followingIndent = t.value.slice(t.selectionEnd).match(/^ */)![0].length;
       t.setRangeText(
@@ -912,9 +944,10 @@ export function initApp() {
     clearTimeout((appVars.el.editor as HTMLTextAreaElement & { _timer?: ReturnType<typeof setTimeout> })._timer);
     (appVars.el.editor as HTMLTextAreaElement & { _timer?: ReturnType<typeof setTimeout> })._timer = setTimeout(appCalls.refreshEditor, 100);
   });
-  appVars.el.editor.addEventListener('scroll', () =>
-    appCalls.updateGutter(appVars.mainEditor.session?.diagnostics || []),
-  );
+  appVars.el.editor.addEventListener('scroll', () => {
+    appCalls.updateGutter(appVars.mainEditor.session?.diagnostics || []);
+    appVars.codeFlow?.syncScroll();
+  });
 
   appCalls.$('#failureClose').onclick = () => appCalls.$('#failureModal').classList.remove('show');
   appCalls.$('#failureSelect').onchange = () => {
@@ -1476,6 +1509,213 @@ export function initApp() {
     appCalls.$(`#${p}Cancel`).dataset.blockuiAction = 'cancel';
     appCalls.$(`#${p}Cancel`).onclick = () => appCalls.cancelEditorPending(binding);
   }
+  const editorShell = appVars.el.editor.closest<HTMLElement>('.editor-shell');
+  if (editorShell) {
+    const composingCards = new Set<HTMLTextAreaElement | HTMLInputElement>();
+    const pruneComposingCards = () => {
+      let dropped = false;
+      for (const field of [...composingCards]) {
+        if (!field.isConnected || field.closest('[hidden]')) {
+          composingCards.delete(field);
+          appVars.composingEditors.delete(field);
+          dropped = true;
+        }
+      }
+      if (dropped && composingCards.size === 0) appVars.composingEditors.delete(appVars.el.editor);
+    };
+    appVars.el.editor.addEventListener('focus', pruneComposingCards);
+    appVars.el.editor.addEventListener('keydown', pruneComposingCards, true);
+    appVars.codeFlow = createCodeFlowController({
+      shell: editorShell,
+      editor: appVars.el.editor,
+      gutter: appVars.el.gutter,
+      getSource: () => appVars.el.editor.value,
+      getOwnerKey: () => appCalls.bindingOwner(appVars.mainEditor),
+      getLineLayout: () => (appVars.el.editor.clientWidth ? appCalls.wrappedCodeLines() : null),
+      getSymbols: () => buildSymbols(appVars.project),
+      getProject: () => appVars.project,
+      getActorNames: () => [appVars.project.stage.name, ...appVars.project.components.map((c) => c.name)],
+      getErrorLines: () => new Set(appVars.gutterMarks.errors.map((d) => d.line).filter((n): n is number => typeof n === 'number' && n > 0)),
+      getLevel: () => document.body.dataset.uiLevel || appVars.baseUiLevel,
+      isMeijin: () => appCalls.currentIsMeijin() || appCalls.workIsMeijin(),
+      isLocked: appCalls.modelLocked,
+      isCodeMode: () => appCalls.shownEditorMode() === 'code' && !appVars.sourceOverviewOpen,
+      isComposing: (el) => {
+        pruneComposingCards();
+        return !!el && el.isConnected && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') && appVars.composingEditors.has(el as HTMLTextAreaElement | HTMLInputElement);
+      },
+      setComposing: (el, on) => {
+        pruneComposingCards();
+        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+          const field = el as HTMLTextAreaElement | HTMLInputElement;
+          if (on) {
+            appVars.composingEditors.add(field);
+            if (field !== appVars.el.editor) {
+              composingCards.add(field);
+              appVars.composingEditors.add(appVars.el.editor);
+            }
+          } else {
+            appVars.composingEditors.delete(field);
+            if (field !== appVars.el.editor) {
+              composingCards.delete(field);
+              if (composingCards.size === 0) appVars.composingEditors.delete(appVars.el.editor);
+            }
+          }
+        }
+      },
+      commitSource: (next, opts) => {
+        if (appCalls.modelLocked()) return;
+        appVars.codeFlowCommitDepth++;
+        try {
+          if (appVars.el.editor.value !== next) appVars.el.editor.value = next;
+          if (opts?.fromInput) {
+            appVars.codeFlowCardSynced = { ownerKey: appCalls.bindingOwner(appVars.mainEditor), source: next };
+            appCalls.saveEditor({ fromInput: true });
+            clearTimeout((appVars.el.editor as HTMLTextAreaElement & { _timer?: ReturnType<typeof setTimeout> })._timer);
+            (appVars.el.editor as HTMLTextAreaElement & { _timer?: ReturnType<typeof setTimeout> })._timer = setTimeout(appCalls.refreshEditor, 100);
+          } else {
+            appVars.codeFlowCardSynced = null;
+            try {
+              appCalls.commitSource(appVars.mainEditor, next, { atomic: opts?.atomic !== false, flushQueued: true });
+            } catch (error) {
+              if (!(error instanceof AkariError)) throw error;
+              appCalls.saveEditor({ fromInput: true });
+            }
+            if (opts?.selectionStart !== undefined && opts?.selectionEnd !== undefined) {
+              appVars.el.editor.setSelectionRange(opts.selectionStart, opts.selectionEnd);
+            }
+            appCalls.refreshEditor();
+          }
+        } finally {
+          appVars.codeFlowCommitDepth--;
+        }
+      },
+      notify: (msg) => appCalls.setStatus(msg),
+      undo: appCalls.undo,
+      redo: appCalls.redoDo,
+    });
+    if (typeof ResizeObserver === 'function')
+      new ResizeObserver(() => {
+        if (
+          appVars.el.editor.clientWidth &&
+          appCalls.shownEditorMode() === 'code' &&
+          !appVars.sourceOverviewOpen &&
+          appVars.codeFlowCommitDepth === 0 &&
+          !(appVars.codeFlow?.isCardMode() && document.activeElement?.getAttribute?.('data-code-card-input') === 'true')
+        )
+          appVars.codeFlow?.refresh();
+      }).observe(appVars.el.editor);
+  }
+  appVars.flowRuntime = createFlowRuntimeController({
+    getProject: () => appVars.project,
+    getRuntime: () => appVars.runtime,
+    getScheduler: () => appVars.scheduler,
+    getAppState: () => appVars.appState,
+    getUiLevel: () => document.body.dataset.uiLevel || appVars.baseUiLevel,
+    isRunFinished: () => appVars.runFinished,
+    getLocation: (task, node) => {
+      const loc = appCalls.sourceLocation(task, node);
+      const script = loc.key.startsWith('script:') ? appCalls.runningScript(loc.key) : null;
+      const ownerName = loc.targetId === MEIJIN_OWNER
+        ? '名人の本文'
+        : loc.targetId === 'stage'
+          ? appVars.project.stage.name
+          : appCalls.componentById(loc.targetId)?.name || '動き';
+      const src = script?.source ?? (loc.key.startsWith('action:') ? appVars.project.actions.find((a) => 'action:' + a.id === loc.key)?.source : undefined);
+      return {
+        key: loc.key,
+        line: loc.line,
+        targetId: loc.targetId || null,
+        ownerName,
+        statementText: appCalls.runningSentence(src, loc),
+      };
+    },
+    onHighlightTrace: (hl) => appCalls.applyScrubHighlight(hl),
+    onJumpToEdit: ({ key, line, targetId }) => {
+      const sourceKey = appVars.compiled?.items?.find((item) => item.key === key)?.documentKey || key;
+      if (appVars.runtime || appVars.scheduler || appVars.appState !== 'DESIGN') appCalls.stopRun();
+      if (sourceKey.startsWith('action:') || sourceKey.startsWith('function:')) {
+        if (!appCalls.confirmCallableDiscard()) return;
+        appCalls.renderCallableList(sourceKey);
+        appCalls.loadCallable(sourceKey);
+        appCalls.$('#procModal').classList.add('show');
+        appCalls.renderEditorBinding(appVars.draftEditor);
+        appCalls.setStatus('条件を 直す ばしょを 開いたよ');
+        return;
+      }
+      const script = scriptBySourceKey(appVars.project, sourceKey) ||
+        (targetId ? appVars.project.scripts.find((x) => x.targetId === targetId) : undefined);
+      if (script) {
+        appVars.selectedId = script.targetId;
+        appVars.currentEvent = script.event;
+        appVars.selectedScriptId = script.id || null;
+        appCalls.hideSourceOverview();
+        appCalls.renderAll();
+        appCalls.loadEditor();
+        appCalls.refreshEditor();
+      }
+      const targetLine = Math.max(1, line || 1);
+      if (appCalls.shownEditorMode() === 'blocks') {
+        appVars.mainEditor.view?.anchorParentHeading(targetLine);
+        appVars.mainEditor.view?.focus({ line: targetLine });
+        appVars.mainEditor.view?.highlight({ key: appCalls.bindingOwner(appVars.mainEditor), line: targetLine });
+      } else {
+        const lines = appVars.el.editor.value.split('\n');
+        const clamped = clamp(targetLine, 1, Math.max(1, lines.length));
+        const start = lines.slice(0, clamped - 1).reduce((sum, row) => sum + row.length + 1, 0);
+        const end = start + (lines[clamped - 1] || '').length;
+        appVars.el.editor.focus({ preventScroll: true });
+        appVars.el.editor.setSelectionRange(start, end);
+        appVars.codeFlow?.refresh();
+        appVars.codeFlow?.scrollToAnchor(clamped, { preferParent: false });
+      }
+      appCalls.setStatus('条件を 直す ばしょを 開いたよ');
+    },
+    onSplitModeChange: (active) => {
+      appVars.stageView.fitStage();
+      appCalls.fitRunStageMinimum();
+      if (active) {
+        appCalls.renderEditorBinding(appVars.mainEditor);
+        appCalls.updateGutter();
+        appVars.codeFlow?.refresh();
+        appCalls.syncFlowTrace();
+        const resetBlockScrollLeft = () => {
+          const ws = appCalls.$('#blockEditor').querySelector<HTMLElement>('.blockui-workspace');
+          if (ws) ws.scrollLeft = 0;
+        };
+        resetBlockScrollLeft();
+        requestAnimationFrame(() => {
+          appVars.stageView.fitStage();
+          appCalls.updateGutter();
+          appVars.codeFlow?.refresh();
+          resetBlockScrollLeft();
+        });
+      }
+    },
+  });
+  appVars.el.form.addEventListener('click', (event) => {
+    if (event.target === appVars.el.form && appVars.runtime && appVars.scheduler && !document.querySelector('.modal.show') && !appVars.tutorial)
+      appVars.flowRuntime?.recordClickInput('stage');
+  });
+  window.addEventListener('keydown', (event) => {
+    if (
+      !appVars.runtime ||
+      !appVars.scheduler?.running ||
+      appVars.scheduler.paused ||
+      event.repeat ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      (event.target as Partial<Element>).closest?.('input,textarea,select,.modal,dialog')
+    )
+      return;
+    if ((event.target as Partial<Element>).closest?.('button') && (event.key === ' ' || event.key === 'Enter')) return;
+    const mapped = ({ ArrowUp: '上', ArrowDown: '下', ArrowLeft: '左', ArrowRight: '右', ' ': '空白', Enter: '決定', Escape: '取消' } as Partial<Record<string, string>>)[event.key]
+      ?? (/^Digit\d$/.test(event.code) && /^[0-9０-９]$/.test(event.key) ? event.code.slice(5) : /^[A-Z]$/.test(event.key) ? event.key.toLowerCase() : event.key);
+    appVars.flowRuntime?.recordKeyInput(mapped);
+  });
   appVars.callableBaseline = appCalls.callableSignature();
   appCalls.$('#questionStop').onclick = appCalls.stopRun;
   // Large multiline insertion through the browser's native editing command can
@@ -1522,8 +1762,9 @@ export function initApp() {
     'beforeinput',
     (event) => {
       if (!['historyUndo', 'historyRedo'].includes(event.inputType) || event.isComposing) return;
-      if ((event.target as Element).matches('#codeEditor,#callableCode,#callableName,#callableArgs,#callablePhrase')) {
+      if ((event.target as Element).matches('#codeEditor,#callableCode,#callableName,#callableArgs,#callablePhrase,[data-code-card-input="true"]')) {
         event.preventDefault();
+        event.stopPropagation();
         event.inputType === 'historyUndo' ? appCalls.undo() : appCalls.redoDo();
       }
     },
@@ -1542,7 +1783,7 @@ export function initApp() {
         if (document.querySelector('.modal.show:not(#procModal),#samplePicker[open]')) return;
         const input = (event.target as Element).closest('input,textarea,[contenteditable]');
         if (input && (input.closest('dialog[open]') || !input.matches(
-          '#codeEditor,#callableCode,#callableName,#callableArgs,#callablePhrase,[data-blockui-field],[data-blockui-annotation],[data-blockui-structured-role]',
+          '#codeEditor,#callableCode,#callableName,#callableArgs,#callablePhrase,[data-blockui-field],[data-blockui-annotation],[data-blockui-structured-role],[data-code-card-input="true"]',
         ))) {
           // Searches and standalone text dialogs keep native text history.
           // Do not let the block editor flush their input on the bubbling shortcut.
@@ -1572,7 +1813,7 @@ export function initApp() {
       if (!target || appCalls.modelLocked() || target.closest('#colorModal,#paintModal')) return;
       if (
         // The note under the code holds the way out of a pending edit (its rewrites and 書いた文のまま考える).
-        target.closest('#blockEditor,#callableBlocks,.editor-modes,#sourceImport,#loseConfirmModal,#saveConfirmModal,#samplePicker,#editorPending,#callablePending') ||
+        target.closest('#blockEditor,#callableBlocks,.editor-modes,#sourceImport,#loseConfirmModal,#saveConfirmModal,#samplePicker,#editorPending,#callablePending,#codeFlowBar,#codeFlowDock,#codeGateDrawer,#codeCardSurface,#codeFlowRail') ||
         // ▶ 動かす closes the input itself and says why it does not run (startRun).
         target.matches('#tutorialStart,#tutorialExit,#undoBtn,#redoBtn,#saveBtn,#callableSaveProject,#newBtn,#sampleBtn,#openBtn,#procBtn,#procClose,[data-blockui-action="cancel"],#sourceHeadingBtn[aria-disabled="true"],#runBtn')
       )
@@ -1595,7 +1836,7 @@ export function initApp() {
       if (
         appCalls.modelLocked() ||
         (event.target===appVars.intentInputFocus?.textarea&&appVars.intentInputFocus.current()) ||
-        (event.target as Element).closest('#blockEditor,#callableBlocks,#sourceImport,#colorModal,#paintModal,[data-intent-input]') ||
+        (event.target as Element).closest('#blockEditor,#callableBlocks,#sourceImport,#colorModal,#paintModal,[data-intent-input],#codeFlowBar,#codeFlowDock,#codeGateDrawer,#codeCardSurface') ||
         ((event.target as Element).matches('#codeEditor') && ['source-import','heading-source'].includes(appVars.mainEditor.session?.pendingEdit?.kind)) ||
         (event.target as Element).matches('#uiLevel,#objectSelect,#eventSelect,#callableType,#callableSelect,#fileInput')
       )
@@ -1633,7 +1874,7 @@ export function initApp() {
         root.contains(event.target as Element) ||
         event.target === binding.textarea ||
         // The focus may go to the note's rewrites (Tab from the code): they decide the pending edit themselves.
-        (event.target as Element).closest('#editorPending,#callablePending') ||
+        (event.target as Element).closest('#editorPending,#callablePending,#codeFlowBar,#codeFlowDock,#codeGateDrawer,#codeCardSurface,#codeFlowRail') ||
         (event.target as Element).matches('#callableName,#callableArgs,#callablePhrase')
       )
         return;
